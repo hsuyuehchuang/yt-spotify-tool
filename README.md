@@ -440,3 +440,24 @@ alias bc='cd ~/Desktop/vscode/github/yt-spotify-tool && python3 bandcamp-to-mp3.
 - 每首歌之間隨機等待 1.5–4 秒
 
 下載時不自動寫入 genre（曲風）；網站提供的曲風標籤不會帶入音檔，歌名、歌手、專輯與封面照常保留。
+
+### YouTube 403／Shazam 尚未開始辨識
+
+Shazam 需要先取得影片音訊，再切片辨識；「下載失敗，跳過」表示尚未進入聲紋辨識。
+本專案使用 `yt-dlp[default]` 的 JavaScript challenge solver 與 Deno，並自動尋找目前 Python 環境中的 Deno，不需要先 activate。
+
+更新或建立環境後重試：
+
+```bash
+make install                 # 預設使用 python3.12；可用 PYTHON=/path/to/python 指定
+make run                     # 貼 DJ mix 網址後選 2
+```
+
+若只要歌名清單、不建立 Spotify 播放清單：
+
+```bash
+.venv/bin/python shazam_pipeline.py "YouTube 網址" --no-spotify
+```
+
+請使用專案的 `.venv/bin/python` 或 `make run`；直接使用其他 Python 可能仍會載入舊版 yt-dlp。
+更新依賴可修復部分 YouTube 403 問題，但登入限制、影片可用性等原因仍需依實際錯誤診斷。

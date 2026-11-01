@@ -1,4 +1,5 @@
 VENV := .venv
+PYTHON ?= python3.12
 PY := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 
@@ -13,9 +14,9 @@ help:
 	@echo "make clean     刪 .venv 與快取"
 
 install:
-	python3 -m venv $(VENV)
+	$(PYTHON) -m venv $(VENV)
 	$(PIP) install -U pip
-	$(PIP) install -r requirements.txt
+	$(PIP) install -U -r requirements.txt
 	@command -v ffmpeg >/dev/null 2>&1 || echo "[WARN] 找不到 ffmpeg，請執行: sudo apt-get install ffmpeg"
 	@test -f .env || (cp .env.example .env && echo "[INFO] 已建立 .env；要用 ACRCloud 請填金鑰（留空=只用 Shazam）")
 	@echo "[OK] 安裝完成。第一次寫 Spotify 會開瀏覽器登入。接著跑: make run"

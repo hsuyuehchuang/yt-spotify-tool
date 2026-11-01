@@ -29,6 +29,7 @@ from utils import (
     print_summary,
     safe_filename,
     title_matches,
+    youtube_runtime_options,
 )
 
 DELAY_MIN = 1.5
@@ -43,6 +44,7 @@ DURATION_TOLERANCE_SEC = 5
 def download_as_mp3(video_url: str, output_path: str) -> bool:
     """output_path 不含副檔名，yt-dlp 會自動加 .mp3"""
     ydl_opts = {
+        **youtube_runtime_options(),
         "quiet": True,
         "no_warnings": True,
         "format": "bestaudio/best",
@@ -93,7 +95,7 @@ def _search_youtube_fallback(song: str, artist: str, duration_ms: int | None) ->
     artists = [a.strip() for a in artist.split(",")]
     duration_sec = duration_ms / 1000 if duration_ms else None
 
-    ydl_opts = {"quiet": True, "no_warnings": True, "extract_flat": True}
+    ydl_opts = {**youtube_runtime_options(), "quiet": True, "no_warnings": True, "extract_flat": True}
 
     def matches(entry):
         vid_title = entry.get("title") or ""
@@ -125,7 +127,7 @@ def mode_scrape(yt_url: str) -> bool:
 
     yt_url = _normalize_url(yt_url)
 
-    ydl_opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "ignoreerrors": True}
+    ydl_opts = {**youtube_runtime_options(), "quiet": True, "no_warnings": True, "extract_flat": True, "ignoreerrors": True}
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(yt_url, download=False)
@@ -225,7 +227,7 @@ def mode_download(yt_url: str) -> bool:
 
     yt_url = _normalize_url(yt_url)
 
-    ydl_info_opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "ignoreerrors": True}
+    ydl_info_opts = {**youtube_runtime_options(), "quiet": True, "no_warnings": True, "extract_flat": True, "ignoreerrors": True}
     try:
         with yt_dlp.YoutubeDL(ydl_info_opts) as ydl:
             info = ydl.extract_info(yt_url, download=False)
@@ -253,6 +255,7 @@ def mode_download(yt_url: str) -> bool:
             print()
 
     ydl_opts = {
+        **youtube_runtime_options(),
         "quiet": True,
         "no_warnings": True,
         "format": "bestaudio/best",

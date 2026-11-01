@@ -2,7 +2,8 @@
 # 系統需另外安裝 ffmpeg：sudo apt-get install ffmpeg
 
 # 既有 script 共用
-yt-dlp>=2024.1.0
+yt-dlp[default]>=2026.10.26  # 包含 YouTube JavaScript challenge solver
+deno>=2.3.0                # yt-dlp 的 JavaScript 執行環境
 spotipy>=2.23.0
 mutagen>=1.47.0
 requests>=2.31.0

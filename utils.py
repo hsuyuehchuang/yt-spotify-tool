@@ -2,11 +2,20 @@ import datetime
 import json
 import os
 import re
+import shutil
+import sys
 import tempfile
 from pathlib import Path
 
 _QUALIFIERS = r'feat|ft|with|prod|remix|edit|mix|version|ver|instrumental|radio'
 _STOPWORDS = {"the", "a", "an", "and", "or", "of", "in", "on", "at", "to", "is", "it"}
+
+
+def youtube_runtime_options() -> dict:
+    """Find pip-installed Deno even when .venv/bin is not on PATH."""
+    sibling = Path(sys.executable).parent / "deno"
+    deno = str(sibling) if sibling.is_file() else shutil.which("deno")
+    return {"js_runtimes": {"deno": {"path": deno}}} if deno else {}
 
 
 def make_output_dir() -> str:

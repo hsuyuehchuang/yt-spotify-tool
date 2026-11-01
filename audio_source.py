@@ -8,6 +8,7 @@
 import os
 
 import yt_dlp
+from utils import youtube_runtime_options
 
 import youtube_cards
 
@@ -26,6 +27,7 @@ def parse_playlist(url: str) -> tuple[str, list[dict]]:
     """回傳 (playlist 標題, [{'id','title'}, ...])。單支影片也回傳長度 1 的清單。"""
     url = normalize_url(url)
     ydl_opts = {
+        **youtube_runtime_options(),
         "quiet": True,
         "no_warnings": True,
         "extract_flat": True,
@@ -53,6 +55,7 @@ def download_audio(video_id: str, dest_dir: str) -> str:
     """下載單支影片的 bestaudio 到 dest_dir，回傳實際檔案路徑。"""
     os.makedirs(dest_dir, exist_ok=True)
     ydl_opts = {
+        **youtube_runtime_options(),
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,

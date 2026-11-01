@@ -627,6 +627,7 @@ async def run_shazam_urls(
             except Exception as exc:
                 had_error = True
                 _emit_log(emit, f"[警告] 下載失敗，跳過: {exc}")
+                _emit_log(emit, "尚未開始 Shazam 辨識：必須先取得音訊。若遇到 YouTube 403，請先執行 make install 更新下載依賴，再重試。")
                 consecutive_blocks = 0
                 continue
 

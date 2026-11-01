@@ -29,7 +29,7 @@ import config
 import music
 import spotify_client
 from cover_match import match_by_cover
-from utils import artist_matches, make_output_dir, print_summary, safe_filename, title_matches
+from utils import artist_matches, make_output_dir, print_summary, safe_filename, title_matches, youtube_runtime_options
 
 # 時長誤差容許範圍（秒）
 DURATION_TOLERANCE_SEC = 5
@@ -109,6 +109,7 @@ def search_youtube(
     artists = [a.strip() for a in artist.split(",")]
 
     ydl_opts = {
+        **youtube_runtime_options(),
         "quiet": True,
         "no_warnings": True,
         "extract_flat": True,
@@ -196,6 +197,7 @@ def download_track(video_id: str, output_path: str) -> bool:
         else video_id
     )
     ydl_opts = {
+        **youtube_runtime_options(),
         "quiet": True,
         "no_warnings": True,
         "format": "bestaudio/best",
