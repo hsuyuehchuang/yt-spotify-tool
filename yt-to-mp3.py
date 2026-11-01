@@ -46,6 +46,8 @@ def download_as_mp3(video_url: str, output_path: str) -> bool:
         "quiet": True,
         "no_warnings": True,
         "format": "bestaudio/best",
+        # Keep title/artist/artwork, but never import website genre tags.
+        "postprocessor_args": {"ffmpeg": ["-metadata", "genre="]},
         "outtmpl": output_path,
         "writethumbnail": True,
         "postprocessors": [
@@ -254,6 +256,8 @@ def mode_download(yt_url: str) -> bool:
         "quiet": True,
         "no_warnings": True,
         "format": "bestaudio/best",
+        # Keep title/artist/artwork, but never import website genre tags.
+        "postprocessor_args": {"ffmpeg": ["-metadata", "genre="]},
         "writethumbnail": True,
         "progress_hooks": [progress_hook],
         "postprocessors": [

@@ -16,6 +16,8 @@ def download_one(url: str, output_dir: str) -> bool:
 
     options = {
         "format": "bestaudio/best",
+        # Keep title/artist/artwork, but never import website genre tags.
+        "postprocessor_args": {"ffmpeg": ["-metadata", "genre="]},
         "outtmpl": os.path.join(
             output_dir, "%(title).100s [%(id)s].%(ext)s"
         ),

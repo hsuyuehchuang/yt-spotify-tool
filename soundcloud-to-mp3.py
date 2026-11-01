@@ -74,6 +74,8 @@ def download_one(url: str, output_dir: str) -> bool:
         "quiet": True,
         "no_warnings": True,
         "format": "bestaudio/best",
+        # Keep title/artist/artwork, but never import website genre tags.
+        "postprocessor_args": {"ffmpeg": ["-metadata", "genre="]},
         "writethumbnail": True,
         "progress_hooks": [progress_hook],
         "postprocessors": [

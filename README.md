@@ -438,3 +438,5 @@ alias bc='cd ~/Desktop/vscode/github/yt-spotify-tool && python3 bandcamp-to-mp3.
 - 已存在的 MP3 自動跳過
 - YouTube 帶 `list=` 或 `/playlist` 的 URL 會被擋下，要求改用 `yt-to-mp3.py`
 - 每首歌之間隨機等待 1.5–4 秒
+
+下載時不自動寫入 genre（曲風）；網站提供的曲風標籤不會帶入音檔，歌名、歌手、專輯與封面照常保留。

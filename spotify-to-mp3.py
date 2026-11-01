@@ -199,6 +199,8 @@ def download_track(video_id: str, output_path: str) -> bool:
         "quiet": True,
         "no_warnings": True,
         "format": "bestaudio/best",
+        # Keep title/artist/artwork, but never import website genre tags.
+        "postprocessor_args": {"ffmpeg": ["-metadata", "genre="]},
         "outtmpl": output_path,
         "postprocessors": [
             {
