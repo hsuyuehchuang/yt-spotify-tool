@@ -1,7 +1,12 @@
-"""Interface contract & post-merge integration tests for service.py and Web GUI.
+"""Integrated interface contract tests for service.py and Web FastAPI app.
 
-Contract specification verified here:
-  - music.detect_platform(url) -> lowercase platform name or None
+Runs 100% offline with zero skipped tests by staging pure source files (from local
+merged repo or read-only sibling core-opt / web-gui worktrees) into an isolated
+temporary directory with a synthetic credential-free config.py, mocked external
+services/subprocesses/OAuth, and Host/Origin-compliant TestClient requests.
+
+Contract verified:
+  - music.detect_platform(url) -> lowercase platform or None (strict host boundary)
   - actions: 'download' (all 5 platforms), 'scrape_download' / 'cards' / 'shazam' (YouTube only)
   - service.run_job(url, action, playlist_name, emit, sp=None, fine=False, refresh=False, acrcloud=False)
       * async coroutine handling 'cards' and 'shazam'
@@ -10,19 +15,16 @@ Contract specification verified here:
           - type='song': song, artist, pos, status, uri
           - type='log': message
       * returns dict: songs (list), playlist_url (str|None), status ('completed'|'partial'|'failed')
-  - Web FastAPI endpoints:
+  - Web FastAPI endpoints (with LocalSecurityMiddleware Host/Origin enforcement):
+      * GET  /, /static/app.js, /static/styles.css
       * POST /api/resolve {url} -> {platform, actions: list[str]}
       * POST /api/jobs {url, action, playlist_name?, fine?, refresh?, acrcloud?, spotify?} -> {job_id}
       * GET  /api/jobs/{id} -> {status, songs, ...}
-      * GET  /api/jobs/{id}/events -> text/event-stream (SSE)
+      * GET  /api/jobs/{id}/events -> text/event-stream (SSE + Last-Event-ID replay)
       * POST /api/jobs/{id}/cancel
       * GET  /api/jobs/{id}/tracklist?format=txt|csv
       * GET  /api/auth/status -> {authenticated: bool}
-      * GET  /login, GET /callback
-
-Note: On the qa-tests branch prior to merging core-opt and web-gui, live module
-integration tests skip cleanly with explicit PENDING INTEGRATION notices while
-schema validator tests and local loopback mock-contract tests run immediately.
+      * GET  /login, GET /callback, POST /api/auth/logout
 """
 
 from __future__ import annotations
@@ -33,9 +35,10 @@ import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import MagicMock, patch
 
-import httpx
+from fastapi.testclient import TestClient
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
@@ -43,12 +46,17 @@ for _p in (str(REPO_ROOT), str(TESTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import audio_source  # noqa: E402
 import qa_env  # noqa: E402
 import qa_playwright_e2e as qa_e2e  # noqa: E402
 
 VALID_JOB_STATUSES = {"completed", "partial", "failed"}
 VALID_ACTIONS_ALL = {"download", "scrape_download", "cards", "shazam"}
+
+LOCAL_BASE_URL = "http://127.0.0.1:8888"
+LOCAL_ORIGIN_HEADERS = {
+    "Host": "127.0.0.1:8888",
+    "Origin": LOCAL_BASE_URL,
+}
 
 
 def validate_emit_event(event: dict) -> list[str]:
@@ -105,13 +113,31 @@ def validate_run_job_result(result: dict) -> list[str]:
     return errors
 
 
-class ContractValidatorAndMockServerTests(unittest.TestCase):
-    """Always-runnable offline contract schema & loopback mock API/SSE verification."""
+def _parse_sse_frames(raw_text: str) -> list[dict]:
+    """Parse SSE text into a list of {'id', 'event', 'data'} frames."""
+    frames: list[dict] = []
+    cur: dict = {}
+    for line in raw_text.splitlines():
+        if not line:
+            if cur:
+                frames.append(cur)
+                cur = {}
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("id:"):
+            cur["id"] = int(line[3:].strip())
+        elif line.startswith("event:"):
+            cur["event"] = line[6:].strip()
+        elif line.startswith("data:"):
+            cur["data"] = json.loads(line[5:].strip())
+    if cur:
+        frames.append(cur)
+    return frames
 
-    def setUp(self):
-        self._ctx = qa_env.isolated_workspace()
-        self.env = self._ctx.__enter__()
-        self.addCleanup(self._ctx.__exit__, None, None, None)
+
+class ContractSchemaTests(unittest.TestCase):
+    """Offline schema validator self-checks."""
 
     def test_emit_and_result_contract_validators(self):
         self.assertEqual(validate_emit_event({"type": "progress", "pct": 0, "hits": 0, "eta": None}), [])
@@ -125,106 +151,26 @@ class ContractValidatorAndMockServerTests(unittest.TestCase):
         )
         self.assertEqual(validate_emit_event({"type": "log", "message": "Scanning..."}), [])
 
-        # Invalid cases caught
         self.assertTrue(validate_emit_event({"type": "progress", "pct": 120, "hits": 0, "eta": None}))
         self.assertTrue(validate_emit_event({"type": "song", "song": "OnlyTitle"}))
         self.assertTrue(validate_emit_event({"type": "log"}))
-
         self.assertEqual(
             validate_run_job_result({"songs": [], "playlist_url": None, "status": "completed"}),
             [],
         )
         self.assertTrue(validate_run_job_result({"songs": [], "playlist_url": None, "status": "unknown"}))
 
-    def test_loopback_mock_server_satisfies_full_web_contract(self):
-        server, _state, base_url = qa_e2e.start_mock_server()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
 
-        with httpx.Client(base_url=base_url, follow_redirects=False, timeout=5.0) as client:
-            # 1. /api/resolve for all 5 platforms + unknown
-            yt = client.post("/api/resolve", json={"url": "https://www.youtube.com/watch?v=abc"}).json()
-            self.assertEqual(yt["platform"], "youtube")
-            self.assertEqual(set(yt["actions"]), VALID_ACTIONS_ALL)
-
-            for plat, url in (
-                ("spotify", "https://open.spotify.com/playlist/123"),
-                ("bandcamp", "https://artist.bandcamp.com/album/demo"),
-                ("soundcloud", "https://soundcloud.com/artist/song"),
-                ("instagram", "https://www.instagram.com/reel/demo/"),
-            ):
-                r = client.post("/api/resolve", json={"url": url}).json()
-                self.assertEqual(r["platform"], plat)
-                self.assertEqual(r["actions"], ["download"])
-
-            unknown = client.post("/api/resolve", json={"url": "https://example.org/unknown"}).json()
-            self.assertIsNone(unknown["platform"])
-            self.assertEqual(unknown["actions"], [])
-
-            # 2. /api/jobs + GET /api/jobs/{id} + SSE /events
-            job_id = client.post(
-                "/api/jobs",
-                json={"url": "https://www.youtube.com/watch?v=abc", "action": "shazam", "spotify": False},
-            ).json()["job_id"]
-            self.assertTrue(job_id)
-
-            detail = client.get(f"/api/jobs/{job_id}").json()
-            self.assertIn("status", detail)
-            self.assertIsInstance(detail["songs"], list)
-
-            sse_resp = client.get(f"/api/jobs/{job_id}/events")
-            self.assertEqual(sse_resp.status_code, 200)
-            self.assertIn("text/event-stream", sse_resp.headers.get("content-type", ""))
-            events = [
-                json.loads(line[6:])
-                for line in sse_resp.text.splitlines()
-                if line.startswith("data: ")
-            ]
-            types = [e["type"] for e in events]
-            self.assertIn("progress", types)
-            self.assertIn("song", types)
-            self.assertIn("log", types)
-            for ev in events:
-                if ev["type"] != "done":
-                    self.assertEqual(validate_emit_event(ev), [], f"Invalid SSE event: {ev}")
-
-            # 3. Tracklist txt & csv
-            txt = client.get(f"/api/jobs/{job_id}/tracklist?format=txt")
-            csv_r = client.get(f"/api/jobs/{job_id}/tracklist?format=csv")
-            self.assertEqual(txt.status_code, 200)
-            self.assertIn("Afterhours Drive", txt.text)
-            self.assertEqual(csv_r.status_code, 200)
-            self.assertIn("song,artist", csv_r.text)
-
-            # 4. Cancel endpoint
-            slow_id = client.post(
-                "/api/jobs",
-                json={"url": "https://www.youtube.com/watch?v=slow1", "action": "shazam"},
-            ).json()["job_id"]
-            cancel_r = client.post(f"/api/jobs/{slow_id}/cancel")
-            self.assertEqual(cancel_r.status_code, 200)
-
-            # 5. Auth status + /login + /callback
-            self.assertEqual(client.get("/api/auth/status").json(), {"authenticated": False})
-            login_r = client.get("/login")
-            self.assertIn(login_r.status_code, (302, 303, 307))
-            cb_r = client.get(login_r.headers["location"])
-            self.assertIn(cb_r.status_code, (200, 302, 303, 307))
-            self.assertEqual(client.get("/api/auth/status").json(), {"authenticated": True})
-
-
-class ServiceModuleContractTests(unittest.TestCase):
-    """Post-merge contract tests for service.py (skips cleanly until core-opt is merged)."""
+class ServiceIntegrationContractTests(unittest.TestCase):
+    """Offline integration tests against the real staged service.py (0 skips)."""
 
     def setUp(self):
-        self._ctx = qa_env.isolated_workspace()
-        self.env = self._ctx.__enter__()
+        self._ctx = qa_env.staged_integrated_env()
+        self.staged = self._ctx.__enter__()
         self.addCleanup(self._ctx.__exit__, None, None, None)
-        self.service, self.skip_reason = qa_env.discover_service_module()
+        self.service = self.staged["service"]
 
     def test_service_run_job_signature_and_async_contract(self):
-        if self.service is None:
-            self.skipTest(self.skip_reason)
         fn = self.service.run_job
         self.assertTrue(inspect.iscoroutinefunction(fn), "service.run_job must be async")
         sig = inspect.signature(fn)
@@ -236,62 +182,503 @@ class ServiceModuleContractTests(unittest.TestCase):
             self.assertIn(pname, sig.parameters)
             self.assertEqual(sig.parameters[pname].default, pdefault)
 
-    def test_service_run_job_cards_offline_without_spotify(self):
-        if self.service is None:
-            self.skipTest(self.skip_reason)
-        emitted: list[dict] = []
+    def test_service_run_job_cards_without_and_with_mock_spotify(self):
+        audio_source = sys.modules["audio_source"]
+        youtube_cards = sys.modules["youtube_cards"]
+        spotify_client = sys.modules["spotify_client"]
+
+        cards_payload = [
+            {"song": "Existing Track", "artist": "DJ A", "album": None},
+            {"song": "Fresh Track", "artist": "DJ B", "album": None},
+        ]
+
+        # 1) sp=None -> recognize-only mode
+        emitted_no_sp: list[dict] = []
         with (
             patch.object(audio_source, "parse_playlist", return_value=("Card Mix", [{"id": "v1", "title": "Mix 1"}])),
-            patch.object(
-                audio_source,
-                "fetch_youtube_cards",
-                return_value=[{"song": "Card Song", "artist": "Card Artist", "album": None}],
-            ),
+            patch.object(youtube_cards, "fetch_youtube_cards", return_value=cards_payload),
         ):
-            result = asyncio.run(
+            res_no_sp = asyncio.run(
                 self.service.run_job(
                     "https://www.youtube.com/watch?v=v1",
                     "cards",
                     "Card Mix",
-                    emitted.append,
+                    emitted_no_sp.append,
                     sp=None,
+                    refresh=True,
                 )
             )
-        self.assertEqual(validate_run_job_result(result), [])
-        self.assertGreaterEqual(len(result["songs"]), 1)
-        for ev in emitted:
+        self.assertEqual(validate_run_job_result(res_no_sp), [])
+        self.assertEqual(res_no_sp["status"], "completed")
+        self.assertIsNone(res_no_sp["playlist_url"])
+        self.assertEqual([s["status"] for s in res_no_sp["songs"]], ["recognized", "recognized"])
+        for ev in emitted_no_sp:
             self.assertEqual(validate_emit_event(ev), [], f"Invalid emit event: {ev}")
 
+        # 2) Mock authorized Spotipy client -> existing URI deduped, new URI added
+        sp = MagicMock()
+        sp.me.return_value = {"id": "qa_user"}
+        sp.current_user_playlists.return_value = {
+            "items": [{
+                "id": "pl_cards",
+                "name": "Card Mix",
+                "owner": {"id": "qa_user"},
+                "external_urls": {"spotify": "https://open.spotify.com/playlist/pl_cards"},
+            }],
+            "next": None,
+        }
+        sp.playlist_items.return_value = {
+            "items": [{"item": {"uri": "spotify:track:exist1"}}],
+            "next": None,
+        }
 
-class WebAppContractTests(unittest.TestCase):
-    """Post-merge contract tests for FastAPI Web app (skips cleanly until web-gui is merged)."""
+        def fake_search(_sp, song, _artist, cache=None):
+            if song == "Existing Track":
+                return {"uri": "spotify:track:exist1", "name": song, "artists": [{"name": "DJ A"}]}
+            return {"uri": "spotify:track:fresh2", "name": song, "artists": [{"name": "DJ B"}]}
+
+        emitted_sp: list[dict] = []
+        with (
+            patch.object(audio_source, "parse_playlist", return_value=("Card Mix", [{"id": "v1", "title": "Mix 1"}])),
+            patch.object(youtube_cards, "fetch_youtube_cards", return_value=cards_payload),
+            patch.object(spotify_client, "search_track", side_effect=fake_search),
+        ):
+            res_sp = asyncio.run(
+                self.service.run_job(
+                    "https://www.youtube.com/watch?v=v1",
+                    "cards",
+                    "Card Mix",
+                    emitted_sp.append,
+                    sp=sp,
+                    refresh=True,
+                )
+            )
+        self.assertEqual(validate_run_job_result(res_sp), [])
+        self.assertEqual(res_sp["status"], "completed")
+        self.assertEqual(res_sp["playlist_url"], "https://open.spotify.com/playlist/pl_cards")
+        self.assertEqual([s["status"] for s in res_sp["songs"]], ["already_exists", "spotify"])
+        sp.playlist_add_items.assert_called_once_with("pl_cards", ["spotify:track:fresh2"])
+
+    def test_service_run_job_shazam_progress_song_log_and_blocked_partial(self):
+        audio_source = sys.modules["audio_source"]
+        slicer = sys.modules["slicer"]
+        recognizer = sys.modules["recognizer"]
+
+        fake_audio = self.staged["work"] / "shazam_tmp.webm"
+        fake_audio.write_bytes(b"fake-audio")
+
+        async def fake_rec_ok(chunk):
+            if chunk == b"w0":
+                return {"track_id": "t1", "title": "Midnight Groove", "artist": "DJ QA", "source": "Shazam"}
+            return None
+
+        call_idx = {"n": 0}
+
+        def fake_cut(_path, start, _dur):
+            idx = call_idx["n"]
+            call_idx["n"] += 1
+            return f"w{idx}".encode("ascii")
+
+        emitted: list[dict] = []
+        fake_chain = MagicMock()
+        fake_chain.recognize = fake_rec_ok
+        fake_chain.engines = []
+
+        with (
+            patch.object(audio_source, "parse_playlist", return_value=("DJ Set", [{"id": "v_ok", "title": "Set 1"}])),
+            patch.object(audio_source, "fetch_youtube_cards", return_value=[]),
+            patch.object(audio_source, "download_audio", return_value=str(fake_audio)),
+            patch.object(slicer, "probe_duration", return_value=60.0),
+            patch.object(slicer, "cut", side_effect=fake_cut),
+            patch.object(self.service, "build_recognizer", return_value=fake_chain),
+        ):
+            res = asyncio.run(
+                self.service.run_job(
+                    "https://www.youtube.com/watch?v=v_ok",
+                    "shazam",
+                    "DJ Set",
+                    emitted.append,
+                    sp=None,
+                    fine=False,
+                    refresh=True,
+                )
+            )
+        self.assertEqual(validate_run_job_result(res), [])
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual([s["song"] for s in res["songs"]], ["Midnight Groove"])
+        types = {e["type"] for e in emitted}
+        self.assertTrue({"progress", "song", "log"}.issubset(types))
+        for ev in emitted:
+            self.assertEqual(validate_emit_event(ev), [], f"Invalid emit event: {ev}")
+        self.assertFalse(fake_audio.exists(), "Temp audio file must be cleaned up")
+
+        # Rate-limited mid-video after 1 hit -> status == 'partial' with partial song preserved
+        fake_audio2 = self.staged["work"] / "shazam_blk.webm"
+        fake_audio2.write_bytes(b"fake-audio")
+        blk_step = {"n": 0}
+
+        async def fake_rec_block(_chunk):
+            blk_step["n"] += 1
+            if blk_step["n"] == 1:
+                return {"track_id": "p1", "title": "Saved Before Block", "artist": "DJ QA", "source": "Shazam"}
+            raise recognizer.RecognitionBlocked(reason="HTTP 429")
+
+        fake_chain2 = MagicMock()
+        fake_chain2.recognize = fake_rec_block
+        fake_chain2.engines = []
+
+        with (
+            patch.object(audio_source, "parse_playlist", return_value=("DJ Set 2", [{"id": "v_blk", "title": "Set 2"}])),
+            patch.object(audio_source, "fetch_youtube_cards", return_value=[]),
+            patch.object(audio_source, "download_audio", return_value=str(fake_audio2)),
+            patch.object(slicer, "probe_duration", return_value=90.0),
+            patch.object(slicer, "cut", return_value=b"wav"),
+            patch.object(self.service, "build_recognizer", return_value=fake_chain2),
+        ):
+            res_partial = asyncio.run(
+                self.service.run_job(
+                    "https://www.youtube.com/watch?v=v_blk",
+                    "shazam",
+                    "DJ Set 2",
+                    lambda _e: None,
+                    sp=None,
+                    refresh=True,
+                )
+            )
+        self.assertEqual(validate_run_job_result(res_partial), [])
+        self.assertEqual(res_partial["status"], "partial")
+        self.assertEqual([s["song"] for s in res_partial["songs"]], ["Saved Before Block"])
+
+    def test_service_run_job_rejects_invalid_action_and_non_youtube_url(self):
+        with self.assertRaises(ValueError):
+            asyncio.run(
+                self.service.run_job(
+                    "https://www.youtube.com/watch?v=abc",
+                    "download",
+                    None,
+                    lambda _e: None,
+                )
+            )
+
+        res = asyncio.run(
+            self.service.run_job(
+                "https://open.spotify.com/playlist/123",
+                "shazam",
+                None,
+                lambda _e: None,
+            )
+        )
+        self.assertEqual(validate_run_job_result(res), [])
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["songs"], [])
+
+
+class WebAppIntegrationContractTests(unittest.TestCase):
+    """Offline integration tests against the real staged web/app.py (0 skips)."""
 
     def setUp(self):
-        self._ctx = qa_env.isolated_workspace()
-        self.env = self._ctx.__enter__()
+        self._ctx = qa_env.staged_integrated_env()
+        self.staged = self._ctx.__enter__()
         self.addCleanup(self._ctx.__exit__, None, None, None)
-        self.app, self.skip_reason = qa_env.discover_web_app()
 
-    def test_web_resolve_and_auth_status_offline(self):
-        if self.app is None:
-            self.skipTest(self.skip_reason)
-        from fastapi.testclient import TestClient
+    def _build_client(self, *, service_runner=None, subprocess_exec=None) -> TestClient:
+        web_app_mod = self.staged["web_app"]
 
-        with TestClient(self.app) as client:
-            auth = client.get("/api/auth/status")
-            self.assertEqual(auth.status_code, 200)
-            self.assertEqual(auth.json().get("authenticated"), False)
+        def oauth_factory(**kwargs):
+            return qa_e2e.MockSpotifyOAuth(base_url=LOCAL_BASE_URL, **kwargs)
 
-            yt = client.post("/api/resolve", json={"url": "https://www.youtube.com/watch?v=abc"})
-            self.assertEqual(yt.status_code, 200)
-            yt_data = yt.json()
-            self.assertEqual(yt_data.get("platform"), "youtube")
-            self.assertEqual(set(yt_data.get("actions") or []), VALID_ACTIONS_ALL)
+        settings = web_app_mod.WebSettings(
+            host="127.0.0.1",
+            port=8888,
+            allowed_hosts={"127.0.0.1:8888", "127.0.0.1"},
+            allowed_origins={LOCAL_BASE_URL},
+            spotify_client_id="qa-dummy-client-id",
+            spotify_client_secret="qa-dummy-client-secret",
+            spotify_redirect_uri=f"{LOCAL_BASE_URL}/callback",
+            token_cache_path=self.staged["token_cache"],
+            allow_config_fallback=False,
+            heartbeat_interval=5.0,
+            oauth_factory=oauth_factory,
+            service_runner=service_runner or qa_e2e.mock_service_runner,
+            subprocess_exec=subprocess_exec or qa_e2e.mock_subprocess_exec,
+        )
+        app = web_app_mod.create_app(settings)
+        client = TestClient(app, base_url=LOCAL_BASE_URL)
+        self.addCleanup(client.close)
+        return client
 
-            sp = client.post("/api/resolve", json={"url": "https://open.spotify.com/playlist/abc"})
-            self.assertEqual(sp.status_code, 200)
-            self.assertEqual(sp.json().get("platform"), "spotify")
-            self.assertEqual(sp.json().get("actions"), ["download"])
+    def test_web_host_origin_referer_and_security_headers(self):
+        client = self._build_client()
+
+        # Compliant Host + Origin accepted with full security headers
+        ok_html = client.get("/", headers={"Host": "127.0.0.1:8888"})
+        self.assertEqual(ok_html.status_code, 200)
+        self.assertEqual(ok_html.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(ok_html.headers.get("x-frame-options"), "DENY")
+        self.assertEqual(ok_html.headers.get("referrer-policy"), "no-referrer")
+        self.assertIn("default-src 'self'", ok_html.headers.get("content-security-policy", ""))
+
+        # Spoofed Host rejected (403)
+        bad_host = client.get("/api/auth/status", headers={"Host": "evil.example:8888"})
+        self.assertEqual(bad_host.status_code, 403)
+
+        # Spoofed Origin rejected (403)
+        bad_origin = client.post(
+            "/api/resolve",
+            json={"url": "https://www.youtube.com/watch?v=abc"},
+            headers={"Host": "127.0.0.1:8888", "Origin": "https://evil.example"},
+        )
+        self.assertEqual(bad_origin.status_code, 403)
+
+        # Spoofed Referer on POST rejected (403)
+        bad_referer = client.post(
+            "/api/resolve",
+            json={"url": "https://www.youtube.com/watch?v=abc"},
+            headers={"Host": "127.0.0.1:8888", "Referer": "https://evil.example/phish"},
+        )
+        self.assertEqual(bad_referer.status_code, 403)
+
+    def test_web_static_assets_served_locally(self):
+        client = self._build_client()
+        for path, ctype_part, marker in (
+            ("/", "text/html", "YT Music Tools"),
+            ("/static/app.js", "javascript", "resolveCurrentUrl"),
+            ("/static/styles.css", "text/css", ".app-shell"),
+        ):
+            with self.subTest(path=path):
+                r = client.get(path, headers={"Host": "127.0.0.1:8888"})
+                self.assertEqual(r.status_code, 200)
+                self.assertIn(ctype_part, r.headers.get("content-type", "").lower())
+                self.assertIn(marker, r.text)
+
+    def test_web_resolve_five_platforms_and_spoofed_urls(self):
+        client = self._build_client()
+
+        yt = client.post(
+            "/api/resolve",
+            json={"url": "https://www.youtube.com/watch?v=abc"},
+            headers=LOCAL_ORIGIN_HEADERS,
+        )
+        self.assertEqual(yt.status_code, 200)
+        self.assertEqual(yt.json()["platform"], "youtube")
+        self.assertEqual(set(yt.json()["actions"]), VALID_ACTIONS_ALL)
+
+        for plat, url in (
+            ("spotify", "https://open.spotify.com/playlist/123"),
+            ("bandcamp", "https://artist.bandcamp.com/album/demo"),
+            ("soundcloud", "https://soundcloud.com/artist/song"),
+            ("instagram", "https://www.instagram.com/reel/demo/"),
+        ):
+            with self.subTest(platform=plat):
+                r = client.post("/api/resolve", json={"url": url}, headers=LOCAL_ORIGIN_HEADERS)
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json()["platform"], plat)
+                self.assertEqual(r.json()["actions"], ["download"])
+
+        spoofed = client.post(
+            "/api/resolve",
+            json={"url": "https://evil.example/?q=youtube.com"},
+            headers=LOCAL_ORIGIN_HEADERS,
+        )
+        self.assertEqual(spoofed.status_code, 200)
+        self.assertIsNone(spoofed.json()["platform"])
+        self.assertEqual(spoofed.json()["actions"], [])
+
+        bad_scheme = client.post(
+            "/api/resolve",
+            json={"url": "file:///etc/passwd"},
+            headers=LOCAL_ORIGIN_HEADERS,
+        )
+        self.assertEqual(bad_scheme.status_code, 400)
+
+    def test_web_service_job_sse_replay_tracklist_and_cancel(self):
+        async def fast_runner(url, action, playlist_name, emit, **_kwargs):
+            emit({"type": "log", "message": "Starting fast job"})
+            if "slowCancel" in url:
+                emit({"type": "progress", "pct": 15, "hits": 0, "eta": 90})
+                await asyncio.Event().wait()
+                return {"status": "partial", "songs": [], "playlist_url": None}
+            emit({"type": "progress", "pct": 50, "hits": 1, "eta": 10})
+            s1 = {
+                "song": "Afterhours Drive",
+                "artist": "Low Heat",
+                "pos": 12.0,
+                "status": "recognized",
+                "uri": None,
+            }
+            s2 = {
+                "song": "=SUM(A1:A2)",
+                "artist": "Formula Artist",
+                "pos": 45.0,
+                "status": "not_found",
+                "uri": None,
+            }
+            emit({"type": "song", **s1})
+            emit({"type": "song", **s2})
+            emit({"type": "progress", "pct": 100, "hits": 2, "eta": 0})
+            return {"status": "completed", "songs": [s1, s2], "playlist_url": None}
+
+        client = self._build_client(service_runner=fast_runner)
+
+        # 1) Create shazam job (spotify=False)
+        created = client.post(
+            "/api/jobs",
+            json={
+                "url": "https://www.youtube.com/watch?v=fast1",
+                "action": "shazam",
+                "playlist_name": "QA Set",
+                "fine": True,
+                "refresh": True,
+                "spotify": False,
+            },
+            headers=LOCAL_ORIGIN_HEADERS,
+        )
+        self.assertEqual(created.status_code, 200)
+        job_id = created.json()["job_id"]
+
+        # 2) Consume full SSE stream & verify contract frames
+        sse = client.get(f"/api/jobs/{job_id}/events", headers={"Host": "127.0.0.1:8888"})
+        self.assertEqual(sse.status_code, 200)
+        self.assertIn("text/event-stream", sse.headers.get("content-type", ""))
+        frames = _parse_sse_frames(sse.text)
+        events_by_type = [f["event"] for f in frames]
+        self.assertIn("progress", events_by_type)
+        self.assertIn("song", events_by_type)
+        self.assertIn("log", events_by_type)
+        self.assertIn("done", events_by_type)
+        for frame in frames:
+            if frame["event"] in ("progress", "song", "log"):
+                self.assertEqual(validate_emit_event(frame["data"]), [], f"Invalid SSE event: {frame}")
+
+        # 3) Last-Event-ID replay returns only newer frames
+        mid_id = frames[1]["id"]
+        replay = client.get(
+            f"/api/jobs/{job_id}/events",
+            headers={"Host": "127.0.0.1:8888", "Last-Event-ID": str(mid_id)},
+        )
+        replayed_frames = _parse_sse_frames(replay.text)
+        self.assertTrue(all(f["id"] > mid_id for f in replayed_frames))
+
+        # 4) Job detail & tracklist txt/csv export (including CSV formula escaping)
+        detail = client.get(f"/api/jobs/{job_id}", headers={"Host": "127.0.0.1:8888"}).json()
+        self.assertEqual(detail["status"], "completed")
+        self.assertEqual(len(detail["songs"]), 2)
+
+        txt = client.get(f"/api/jobs/{job_id}/tracklist?format=txt", headers={"Host": "127.0.0.1:8888"})
+        csv_r = client.get(f"/api/jobs/{job_id}/tracklist?format=csv", headers={"Host": "127.0.0.1:8888"})
+        self.assertEqual(txt.status_code, 200)
+        self.assertIn("Afterhours Drive - Low Heat", txt.text)
+        self.assertEqual(csv_r.status_code, 200)
+        self.assertIn("'=SUM(A1:A2)", csv_r.text)
+
+        # 5) Cancel slow job
+        slow = client.post(
+            "/api/jobs",
+            json={"url": "https://www.youtube.com/watch?v=slowCancel", "action": "shazam", "spotify": False},
+            headers=LOCAL_ORIGIN_HEADERS,
+        ).json()
+        cancel_r = client.post(
+            f"/api/jobs/{slow['job_id']}/cancel",
+            headers=LOCAL_ORIGIN_HEADERS,
+        )
+        self.assertEqual(cancel_r.status_code, 200)
+        self.assertEqual(cancel_r.json()["status"], "cancelled")
+        self.assertTrue(cancel_r.json()["cancelled"])
+
+    def test_web_download_job_mocked_subprocess_and_log_redaction(self):
+        async def leaky_subprocess(*_args, **_kwargs):
+            class _Stdout:
+                def __init__(self):
+                    self._lines = [
+                        b"[1/2] Downloading 50% Authorization: Bearer topsecret_token_123456\n",
+                        b"[2/2] Done 100% client_secret=qa-dummy-client-secret\n",
+                    ]
+
+                async def read(self, _n=4096):
+                    return self._lines.pop(0) if self._lines else b""
+
+            class _Proc:
+                def __init__(self):
+                    self.stdout = _Stdout()
+                    self.returncode = None
+
+                def terminate(self):
+                    self.returncode = -15
+
+                def kill(self):
+                    self.returncode = -9
+
+                async def wait(self):
+                    self.returncode = 0
+                    return 0
+
+            return _Proc()
+
+        client = self._build_client(subprocess_exec=leaky_subprocess)
+        created = client.post(
+            "/api/jobs",
+            json={"url": "https://soundcloud.com/artist/track", "action": "download"},
+            headers=LOCAL_ORIGIN_HEADERS,
+        )
+        self.assertEqual(created.status_code, 200)
+        job_id = created.json()["job_id"]
+
+        # Drain SSE until completion
+        sse = client.get(f"/api/jobs/{job_id}/events", headers={"Host": "127.0.0.1:8888"})
+        self.assertEqual(sse.status_code, 200)
+        self.assertNotIn("topsecret_token_123456", sse.text)
+        self.assertNotIn("qa-dummy-client-secret", sse.text)
+        self.assertIn("[REDACTED]", sse.text)
+
+        detail = client.get(f"/api/jobs/{job_id}", headers={"Host": "127.0.0.1:8888"}).json()
+        self.assertEqual(detail["status"], "completed")
+        self.assertEqual(detail["progress"]["pct"], 100)
+
+    def test_web_oauth_status_login_callback_state_binding_and_logout(self):
+        client = self._build_client()
+
+        # Initially unauthenticated in clean temp token cache
+        s0 = client.get("/api/auth/status", headers={"Host": "127.0.0.1:8888"})
+        self.assertEqual(s0.status_code, 200)
+        self.assertFalse(s0.json()["authenticated"])
+        self.assertTrue(s0.json()["configured"])
+
+        # /login issues state + sets HttpOnly bind cookie
+        login_r = client.get("/login", headers={"Host": "127.0.0.1:8888"}, follow_redirects=False)
+        self.assertEqual(login_r.status_code, 302)
+        loc = login_r.headers["location"]
+        state = parse_qs(urlsplit(loc).query)["state"][0]
+        self.assertIn("spotify_oauth_bind", login_r.cookies)
+
+        # Bad state rejected (400)
+        bad_cb = client.get(
+            "/callback?code=qa-mock-code&state=wrong-state",
+            headers={"Host": "127.0.0.1:8888"},
+            follow_redirects=False,
+        )
+        self.assertEqual(bad_cb.status_code, 400)
+
+        # Re-issue login so we have a fresh valid state + cookie, then complete callback
+        login_r2 = client.get("/login", headers={"Host": "127.0.0.1:8888"}, follow_redirects=False)
+        state2 = parse_qs(urlsplit(login_r2.headers["location"]).query)["state"][0]
+        cb_ok = client.get(
+            f"/callback?code=qa-mock-code&state={state2}",
+            headers={"Host": "127.0.0.1:8888"},
+            follow_redirects=False,
+        )
+        self.assertEqual(cb_ok.status_code, 302)
+        self.assertEqual(cb_ok.headers["location"], "/?auth=success")
+        self.assertTrue(self.staged["token_cache"].is_file())
+
+        # Authenticated == True now
+        s1 = client.get("/api/auth/status", headers={"Host": "127.0.0.1:8888"})
+        self.assertTrue(s1.json()["authenticated"])
+
+        # Logout removes temp cache file and resets authenticated to False
+        lo = client.post("/api/auth/logout", headers=LOCAL_ORIGIN_HEADERS)
+        self.assertEqual(lo.status_code, 200)
+        self.assertFalse(lo.json()["authenticated"])
+        self.assertFalse(self.staged["token_cache"].exists())
 
 
 if __name__ == "__main__":

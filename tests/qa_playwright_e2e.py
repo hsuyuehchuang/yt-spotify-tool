@@ -1,37 +1,45 @@
-"""Standalone Playwright mobile & desktop acceptance test script (local, offline, mocked API/SSE).
+"""Standalone Playwright Desktop / Tablet / Mobile acceptance test for the real Web GUI.
+
+Tests the REAL `web/static/index.html`, `web/static/app.js`, and `web/static/styles.css`
+served by the real `web.app:create_app` FastAPI app (staged read-only into an isolated
+temporary directory with a synthetic credential-free `config.py`), with mocked external
+APIs, mocked OAuth exchange, and mocked job events.
 
 Usage:
-  1. Self-test right now (uses built-in local 127.0.0.1 mock API/SSE server + reference UI):
-       python tests/qa_playwright_e2e.py --self-test
+  1. Run directly (launches real staged FastAPI app on loopback 127.0.0.1 with mock backend):
+       python tests/qa_playwright_e2e.py
 
-  2. Post-merge against the real Web GUI (already running locally on 127.0.0.1):
-       python tests/qa_playwright_e2e.py --base-url http://127.0.0.1:8888 --mock-api
+  2. Run against an already-running local loopback server (e.g. post-merge):
+       python tests/qa_playwright_e2e.py --base-url http://127.0.0.1:8888
 
-  3. Optional custom browser executable (if Playwright bundled Chromium is not installed):
-       python tests/qa_playwright_e2e.py --self-test --executable-path /usr/bin/google-chrome
+  3. Optional explicit local Chrome/Chromium executable:
+       python tests/qa_playwright_e2e.py --executable-path /usr/bin/google-chrome
 
 Guarantees:
-  - Runs strictly against loopback (127.0.0.1 / localhost); ANY non-loopback request is aborted
+  - Strict loopback-only networking (127.0.0.1 / localhost); any external request is aborted
     and fails the acceptance run.
-  - Uses isolated temporary HOME / XDG_CONFIG_HOME / XDG_CACHE_HOME and scrubs secret env vars.
-  - Never touches real .env, .cache, ~/Music downloads, or third-party APIs.
+  - Isolated temporary HOME / CWD / XDG dirs / token cache; never touches real .env, .cache,
+    downloads, or sibling workspaces.
+  - Verifies Desktop (1280x800), Tablet (768x1024), and Mobile (390x844) end-to-end flows:
+    auth login/logout, URL resolve, live SSE progress, song results + XSS safety, TXT/CSV
+    export + CSV formula escaping, job cancel, history, and zero horizontal overflow.
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import StringIO
+import asyncio
 import json
-import os
 from pathlib import Path
 import shutil
+import socket
 import sys
-import tempfile
 import threading
 import time
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
+
+import uvicorn
 
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
@@ -39,412 +47,185 @@ for _p in (str(REPO_ROOT), str(TESTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import music  # noqa: E402
 import qa_env  # noqa: E402
 
 VIEWPORTS = {
     "desktop": {"width": 1280, "height": 800, "is_mobile": False, "has_touch": False},
+    "tablet": {"width": 768, "height": 1024, "is_mobile": False, "has_touch": True},
     "mobile": {"width": 390, "height": 844, "is_mobile": True, "has_touch": True},
 }
 
-YOUTUBE_ACTIONS = ["download", "scrape_download", "cards", "shazam"]
-SINGLE_ACTION_PLATFORMS = {"spotify", "bandcamp", "soundcloud", "instagram"}
+YOUTUBE_FAST_URL = "https://www.youtube.com/watch?v=qaMixFast01"
+YOUTUBE_CANCEL_URL = "https://www.youtube.com/watch?v=qaCancelSlow"
+SPOTIFY_URL = "https://open.spotify.com/playlist/qaExample123"
+SPOOFED_URL = "https://evil.example/?q=youtube.com"
 
 
-def resolve_contract(url: str) -> dict:
-    """Contract-compliant URL resolver backed by music.detect_platform."""
-    plat = music.detect_platform(url or "")
-    if plat == "youtube":
-        return {"platform": "youtube", "actions": list(YOUTUBE_ACTIONS)}
-    if plat in SINGLE_ACTION_PLATFORMS:
-        return {"platform": plat, "actions": ["download"]}
-    return {"platform": None, "actions": []}
+class MockSpotifyOAuth:
+    """Offline OAuth stub bound strictly to local loopback /callback (never hits Spotify)."""
 
+    def __init__(self, *, base_url: str, cache_handler, state: str | None = None, **_kwargs):
+        self._base_url = base_url.rstrip("/")
+        self.cache_handler = cache_handler
+        self._state = state
 
-# ---------------------------------------------------------------------------
-# Built-in Local Mock Server (API + SSE + Reference Responsive Single-Page UI)
-# ---------------------------------------------------------------------------
+    def get_authorize_url(self, state: str | None = None) -> str:
+        eff_state = state or self._state or "qa-state"
+        return f"{self._base_url}/callback?code=qa-mock-code&state={eff_state}"
 
-_REFERENCE_HTML = """<!doctype html>
-<html lang="zh-Hant">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>yt-spotify-tool Local QA Harness</title>
-  <style>
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, sans-serif; padding: 16px; max-width: 960px; margin-inline: auto; }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
-    input[type="url"], input[type="text"] { flex: 1 1 220px; min-width: 0; padding: 10px; font-size: 16px; }
-    button { padding: 10px 14px; font-size: 14px; cursor: pointer; }
-    .progress-wrap { width: 100%; background: #e5e7eb; height: 14px; border-radius: 7px; overflow: hidden; margin: 8px 0; }
-    .progress-bar { height: 100%; width: 0%; background: #16a34a; transition: width 0.1s linear; }
-    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-    th, td { border: 1px solid #d1d5db; padding: 6px; text-align: left; word-break: break-word; }
-    #log-box { background: #111827; color: #f9fafb; padding: 8px; font-size: 12px; max-height: 120px; overflow-y: auto; }
-  </style>
-</head>
-<body>
-  <header class="row">
-    <h1 style="margin:0;font-size:20px;">yt-spotify-tool</h1>
-    <span id="auth-badge" data-testid="auth-status">Checking...</span>
-    <a id="login-link" href="/login" data-testid="login-link">Spotify 登入</a>
-  </header>
-
-  <section class="row">
-    <input id="url-input" data-testid="url-input" type="url" placeholder="貼上音樂網址..." />
-    <button id="resolve-btn" data-testid="resolve-btn" type="button">解析</button>
-  </section>
-
-  <div id="platform-info" data-testid="platform-info"></div>
-  <div id="actions-bar" data-testid="actions-bar" class="row"></div>
-
-  <section id="job-panel" data-testid="job-panel" style="display:none;">
-    <div class="row">
-      <strong id="job-status" data-testid="job-status">running</strong>
-      <span id="progress-meta" data-testid="progress-meta">0% | 命中 0 | ETA --</span>
-      <button id="cancel-btn" data-testid="cancel-btn" type="button">取消</button>
-      <a id="dl-txt" data-testid="download-txt" href="#" download>下載 TXT</a>
-      <a id="dl-csv" data-testid="download-csv" href="#" download>下載 CSV</a>
-    </div>
-    <div class="progress-wrap"><div id="progress-bar" class="progress-bar"></div></div>
-    <pre id="log-box" data-testid="log-box"></pre>
-    <table data-testid="songs-table">
-      <thead><tr><th>#</th><th>歌名</th><th>歌手</th><th>狀態</th></tr></thead>
-      <tbody id="songs-body"></tbody>
-    </table>
-  </section>
-
-  <script>
-    let currentJobId = null;
-    let currentES = null;
-
-    async function refreshAuth() {
-      const r = await fetch('/api/auth/status');
-      const d = await r.json();
-      document.getElementById('auth-badge').textContent = d.authenticated ? 'Spotify 已登入' : '未登入';
-    }
-
-    async function resolveUrl() {
-      const url = document.getElementById('url-input').value.trim();
-      const r = await fetch('/api/resolve', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({url})
-      });
-      const d = await r.json();
-      const info = document.getElementById('platform-info');
-      const bar = document.getElementById('actions-bar');
-      bar.innerHTML = '';
-      if (!d.platform) {
-        info.textContent = '不支援的網址';
-        return;
-      }
-      info.textContent = '平台: ' + d.platform;
-      for (const act of d.actions) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.textContent = act;
-        btn.dataset.action = act;
-        btn.setAttribute('data-testid', 'action-' + act);
-        btn.addEventListener('click', () => startJob(url, act));
-        bar.appendChild(btn);
-      }
-    }
-
-    async function startJob(url, action) {
-      if (currentES) { currentES.close(); currentES = null; }
-      document.getElementById('songs-body').innerHTML = '';
-      document.getElementById('log-box').textContent = '';
-      document.getElementById('job-panel').style.display = 'block';
-      document.getElementById('job-status').textContent = 'running';
-
-      const r = await fetch('/api/jobs', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({url, action, playlist_name: 'QA Mix', spotify: false})
-      });
-      const d = await r.json();
-      currentJobId = d.job_id;
-      document.getElementById('dl-txt').href = '/api/jobs/' + currentJobId + '/tracklist?format=txt';
-      document.getElementById('dl-csv').href = '/api/jobs/' + currentJobId + '/tracklist?format=csv';
-
-      const es = new EventSource('/api/jobs/' + currentJobId + '/events');
-      currentES = es;
-      let count = 0;
-      es.onmessage = (ev) => {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'progress') {
-          document.getElementById('progress-bar').style.width = msg.pct + '%';
-          const eta = msg.eta === null || msg.eta === undefined ? '--' : msg.eta + 's';
-          document.getElementById('progress-meta').textContent =
-            msg.pct + '% | 命中 ' + msg.hits + ' | ETA ' + eta;
-        } else if (msg.type === 'song') {
-          count += 1;
-          const tr = document.createElement('tr');
-          tr.innerHTML = '<td>' + count + '</td><td>' + msg.song + '</td><td>' + msg.artist + '</td><td>' + msg.status + '</td>';
-          document.getElementById('songs-body').appendChild(tr);
-        } else if (msg.type === 'log') {
-          document.getElementById('log-box').textContent += msg.message + '\\n';
-        } else if (msg.type === 'done') {
-          document.getElementById('job-status').textContent = msg.status || 'completed';
-          es.close();
+    def get_access_token(self, code: str | None = None, as_dict: bool = False, check_cache: bool = False):
+        if not code:
+            return None
+        token_info = {
+            "access_token": "qa-mock-access-token",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "expires_at": int(time.time()) + 3600,
+            "scope": "playlist-modify-public playlist-modify-private playlist-read-private",
         }
-      };
-      es.onerror = () => { es.close(); };
+        self.cache_handler.save_token_to_cache(token_info)
+        return token_info if as_dict else token_info["access_token"]
+
+    def validate_token(self, token_info: dict | None) -> dict | None:
+        if not token_info or not token_info.get("access_token"):
+            return None
+        if token_info.get("expires_at", 0) <= time.time():
+            return None
+        return token_info
+
+
+async def mock_service_runner(
+    url: str,
+    action: str,
+    playlist_name: str | None,
+    emit,
+    *,
+    sp=None,
+    fine: bool = False,
+    refresh: bool = False,
+    acrcloud: bool = False,
+) -> dict[str, Any]:
+    """Deterministic offline service.run_job stub driving real web/jobs.py SSE events."""
+    emit({"type": "log", "message": f"[QA mock] 開始 {action}（fine={fine}, refresh={refresh}, acrcloud={acrcloud}）"})
+
+    if "qaCancelSlow" in url:
+        emit({"type": "progress", "pct": 20, "hits": 0, "eta": 180})
+        emit({"type": "log", "message": "[QA mock] 模擬長任務等待取消..."})
+        await asyncio.Event().wait()  # cancelled cleanly by JobManager.cancel_job
+        return {"status": "partial", "songs": [], "playlist_url": None}
+
+    emit({"type": "progress", "pct": 25, "hits": 0, "eta": 45})
+    await asyncio.sleep(0.25)
+
+    song_1 = {
+        "song": "Afterhours Drive",
+        "artist": "Low Heat",
+        "pos": 12.0,
+        "status": "spotify" if sp is not None else "recognized",
+        "uri": "spotify:track:1a2b3c4d5e6f7g8h" if sp is not None else None,
+    }
+    emit({"type": "song", **song_1})
+    emit({"type": "progress", "pct": 60, "hits": 1, "eta": 18})
+    emit({"type": "log", "message": "[QA mock] 命中第 1 首：Afterhours Drive"})
+    await asyncio.sleep(0.15)
+
+    # Include XSS & CSV formula probe to verify real frontend escaping & CSV protection
+    song_2 = {
+        "song": "=HYPERLINK(\"http://evil\",\"<img src=x onerror=window.__xss=1>\")",
+        "artist": "Safe Artist",
+        "pos": 75.5,
+        "status": "not_found",
+        "uri": None,
+    }
+    emit({"type": "song", **song_2})
+    emit({"type": "progress", "pct": 100, "hits": 2, "eta": 0})
+    emit({"type": "log", "message": "[QA mock] 辨識完成，共 2 首"})
+
+    return {
+        "status": "completed",
+        "songs": [song_1, song_2],
+        "playlist_url": "https://open.spotify.com/playlist/qaMockPlaylist123" if sp is not None else None,
     }
 
-    async function cancelJob() {
-      if (!currentJobId) return;
-      const r = await fetch('/api/jobs/' + currentJobId + '/cancel', {method: 'POST'});
-      const d = await r.json();
-      if (currentES) { currentES.close(); currentES = null; }
-      document.getElementById('job-status').textContent = d.status || 'cancelled';
-    }
 
-    document.getElementById('resolve-btn').addEventListener('click', resolveUrl);
-    document.getElementById('cancel-btn').addEventListener('click', cancelJob);
-    refreshAuth();
-  </script>
-</body>
-</html>
-"""
-
-
-class MockWebState:
-    """In-memory mock job & OAuth state for local loopback server."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.authenticated = False
-        self.counter = 0
-        self.jobs: dict[str, dict] = {}
-
-    def create_job(self, payload: dict) -> dict:
-        with self.lock:
-            self.counter += 1
-            job_id = f"job-{self.counter}"
-            slow = "slow" in (payload.get("url") or "")
-            songs = [
-                {
-                    "song": "Afterhours Drive",
-                    "artist": "Low Heat",
-                    "pos": 12.0,
-                    "status": "spotify" if payload.get("spotify") else "recognized",
-                    "uri": "spotify:track:qa1" if payload.get("spotify") else None,
-                },
-                {
-                    "song": "In The Sun",
-                    "artist": "Low Heat",
-                    "pos": 48.5,
-                    "status": "not_found",
-                    "uri": None,
-                },
+async def mock_subprocess_exec(*_args, **_kwargs):
+    """Offline mock subprocess for download actions (never spawns yt-dlp)."""
+    class _FakeStdout:
+        def __init__(self):
+            self._chunks = [
+                b"[1/2] Downloading track 50%\n",
+                b"[2/2] Completed 100%\n",
             ]
-            job = {
-                "job_id": job_id,
-                "url": payload.get("url", ""),
-                "action": payload.get("action", "shazam"),
-                "playlist_name": payload.get("playlist_name"),
-                "fine": bool(payload.get("fine", False)),
-                "refresh": bool(payload.get("refresh", False)),
-                "acrcloud": bool(payload.get("acrcloud", False)),
-                "spotify": bool(payload.get("spotify", False)),
-                "status": "running" if slow else "completed",
-                "slow": slow,
-                "cancelled": False,
-                "songs": [] if slow else songs,
-                "playlist_url": "https://open.spotify.com/playlist/qa_mock" if payload.get("spotify") else None,
-            }
-            self.jobs[job_id] = job
-            return job
 
-    def cancel_job(self, job_id: str) -> dict | None:
-        with self.lock:
-            job = self.jobs.get(job_id)
-            if not job:
-                return None
-            job["cancelled"] = True
-            job["status"] = "cancelled"
-            return job
+        async def read(self, _n: int = 4096) -> bytes:
+            await asyncio.sleep(0.05)
+            return self._chunks.pop(0) if self._chunks else b""
+
+    class _FakeProc:
+        def __init__(self):
+            self.stdout = _FakeStdout()
+            self.returncode = None
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+    return _FakeProc()
 
 
-def start_mock_server() -> tuple[ThreadingHTTPServer, MockWebState, str]:
-    """Start an ephemeral loopback-only mock HTTP/SSE server."""
-    state = MockWebState()
+def _pick_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
 
-        def log_message(self, fmt, *args):
-            return  # quiet during tests
+def _start_staged_web_server(staged: dict) -> tuple[uvicorn.Server, threading.Thread, str, Any]:
+    """Start the real FastAPI web app on an ephemeral 127.0.0.1 port with mocked backend."""
+    port = _pick_free_loopback_port()
+    base_url = f"http://127.0.0.1:{port}"
+    web_app_mod = staged["web_app"]
 
-        def _send_json(self, code: int, data: dict):
-            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    def oauth_factory(**kwargs):
+        return MockSpotifyOAuth(base_url=base_url, **kwargs)
 
-        def _read_json(self) -> dict:
-            length = int(self.headers.get("Content-Length") or "0")
-            raw = self.rfile.read(length) if length else b"{}"
-            return json.loads(raw.decode("utf-8") or "{}")
+    settings = web_app_mod.WebSettings(
+        host="127.0.0.1",
+        port=port,
+        allowed_hosts={f"127.0.0.1:{port}", "127.0.0.1"},
+        allowed_origins={base_url},
+        spotify_client_id="qa-dummy-client-id",
+        spotify_client_secret="qa-dummy-client-secret",
+        spotify_redirect_uri=f"{base_url}/callback",
+        token_cache_path=staged["token_cache"],
+        allow_config_fallback=False,
+        heartbeat_interval=5.0,
+        oauth_factory=oauth_factory,
+        service_runner=mock_service_runner,
+        subprocess_exec=mock_subprocess_exec,
+    )
+    app = web_app_mod.create_app(settings)
 
-        def do_GET(self):
-            parsed = urlsplit(self.path)
-            path = parsed.path
-            qs = parse_qs(parsed.query)
-
-            if path == "/":
-                body = _REFERENCE_HTML.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-
-            if path == "/api/auth/status":
-                self._send_json(200, {"authenticated": state.authenticated})
-                return
-
-            if path == "/login":
-                self.send_response(302)
-                self.send_header("Location", "/callback?code=qa-mock-code")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-
-            if path == "/callback":
-                if qs.get("code"):
-                    state.authenticated = True
-                self.send_response(302)
-                self.send_header("Location", "/")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-
-            if path.startswith("/api/jobs/"):
-                parts = path.strip("/").split("/")
-                if len(parts) == 3:
-                    job = state.jobs.get(parts[2])
-                    if not job:
-                        self._send_json(404, {"detail": "job not found"})
-                        return
-                    self._send_json(200, {
-                        "job_id": job["job_id"],
-                        "status": job["status"],
-                        "songs": job["songs"],
-                        "playlist_url": job["playlist_url"],
-                    })
-                    return
-
-                if len(parts) == 4 and parts[3] == "events":
-                    job = state.jobs.get(parts[2])
-                    if not job:
-                        self._send_json(404, {"detail": "job not found"})
-                        return
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-
-                    def emit(obj: dict):
-                        frame = f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
-                        self.wfile.write(frame)
-                        self.wfile.flush()
-
-                    try:
-                        emit({"type": "log", "message": f"Starting {job['action']} job"})
-                        if job["slow"]:
-                            emit({"type": "progress", "pct": 15, "hits": 0, "eta": 120})
-                            for _ in range(30):
-                                if job["cancelled"]:
-                                    emit({"type": "log", "message": "Job cancelled"})
-                                    emit({"type": "done", "status": "cancelled"})
-                                    return
-                                time.sleep(0.05)
-                            emit({"type": "done", "status": "completed"})
-                            return
-
-                        emit({"type": "progress", "pct": 50, "hits": 1, "eta": 12})
-                        emit({"type": "song", **job["songs"][0]})
-                        emit({"type": "progress", "pct": 100, "hits": 2, "eta": 0})
-                        emit({"type": "song", **job["songs"][1]})
-                        emit({"type": "log", "message": "Completed"})
-                        emit({"type": "done", "status": "completed"})
-                    except (BrokenPipeError, ConnectionResetError):
-                        return
-                    return
-
-                if len(parts) == 4 and parts[3] == "tracklist":
-                    job = state.jobs.get(parts[2])
-                    if not job:
-                        self._send_json(404, {"detail": "job not found"})
-                        return
-                    fmt = (qs.get("format") or ["txt"])[0].lower()
-                    if fmt == "csv":
-                        buf = StringIO()
-                        writer = csv.writer(buf)
-                        writer.writerow(["song", "artist", "pos", "status", "uri"])
-                        for s in job["songs"]:
-                            writer.writerow([s["song"], s["artist"], s["pos"], s["status"], s["uri"] or ""])
-                        body = buf.getvalue().encode("utf-8")
-                        ctype = "text/csv; charset=utf-8"
-                    else:
-                        lines = [
-                            f"{s['pos']}s  {s['song']} - {s['artist']} [{s['status']}]"
-                            for s in job["songs"]
-                        ]
-                        body = ("\n".join(lines) + "\n").encode("utf-8")
-                        ctype = "text/plain; charset=utf-8"
-                    self.send_response(200)
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-
-            self._send_json(404, {"detail": "not found"})
-
-        def do_POST(self):
-            path = urlsplit(self.path).path
-            if path == "/api/resolve":
-                body = self._read_json()
-                self._send_json(200, resolve_contract(body.get("url", "")))
-                return
-
-            if path == "/api/jobs":
-                body = self._read_json()
-                job = state.create_job(body)
-                self._send_json(200, {"job_id": job["job_id"]})
-                return
-
-            if path.startswith("/api/jobs/") and path.endswith("/cancel"):
-                parts = path.strip("/").split("/")
-                if len(parts) == 4:
-                    job = state.cancel_job(parts[2])
-                    if not job:
-                        self._send_json(404, {"detail": "job not found"})
-                        return
-                    self._send_json(200, {"status": job["status"]})
-                    return
-
-            self._send_json(404, {"detail": "not found"})
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    uvi_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", access_log=False)
+    server = uvicorn.Server(uvi_cfg)
+    thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-    return server, state, f"http://127.0.0.1:{port}"
 
+    deadline = time.monotonic() + 10.0
+    while not server.started:
+        if time.monotonic() > deadline:
+            server.should_exit = True
+            raise RuntimeError("Timed out waiting for local FastAPI server startup")
+        time.sleep(0.05)
 
-# ---------------------------------------------------------------------------
-# Playwright Browser Detection & Acceptance Runner
-# ---------------------------------------------------------------------------
+    return server, thread, base_url, app
+
 
 def _detect_browser_executable(explicit: str | None) -> str | None:
     if explicit:
@@ -456,259 +237,239 @@ def _detect_browser_executable(explicit: str | None) -> str | None:
     return None
 
 
-def _install_route_guards(context, *, mock_api: bool, blocked_urls: list[str]):
-    """Abort every non-loopback request; optionally mock /api/* and /login /callback."""
-    mock_state = MockWebState()
-
+def _install_loopback_guard(context, blocked_urls: list[str]) -> None:
+    """Abort every non-loopback request so Playwright can never connect externally."""
     def handle_route(route):
-        req = route.request
-        parsed = urlsplit(req.url)
+        parsed = urlsplit(route.request.url)
         host = (parsed.hostname or "").lower()
         if host not in ("127.0.0.1", "localhost", "::1"):
-            blocked_urls.append(req.url)
+            blocked_urls.append(route.request.url)
             route.abort("blockedbyclient")
             return
-
-        if not mock_api:
-            route.continue_()
-            return
-
-        path = parsed.path
-        if path == "/api/auth/status":
-            route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=json.dumps({"authenticated": mock_state.authenticated}),
-            )
-            return
-        if path == "/api/resolve" and req.method == "POST":
-            payload = json.loads(req.post_data or "{}")
-            route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=json.dumps(resolve_contract(payload.get("url", ""))),
-            )
-            return
-        if path == "/api/jobs" and req.method == "POST":
-            payload = json.loads(req.post_data or "{}")
-            job = mock_state.create_job(payload)
-            route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=json.dumps({"job_id": job["job_id"]}),
-            )
-            return
-        if path.startswith("/api/jobs/") and path.endswith("/events"):
-            job_id = path.strip("/").split("/")[2]
-            job = mock_state.jobs.get(job_id) or mock_state.create_job({"url": "", "action": "shazam"})
-            events = [
-                {"type": "log", "message": "Mock SSE connected"},
-                {"type": "progress", "pct": 50, "hits": 1, "eta": 10},
-                {"type": "song", "song": "Afterhours Drive", "artist": "Low Heat", "pos": 12.0, "status": "recognized", "uri": None},
-                {"type": "progress", "pct": 100, "hits": 1, "eta": 0},
-                {"type": "done", "status": "completed"},
-            ]
-            body = "".join(f"data: {json.dumps(e)}\n\n" for e in events)
-            route.fulfill(status=200, content_type="text/event-stream; charset=utf-8", body=body)
-            return
-        if path.startswith("/api/jobs/") and path.endswith("/cancel") and req.method == "POST":
-            job_id = path.strip("/").split("/")[2]
-            mock_state.cancel_job(job_id)
-            route.fulfill(status=200, content_type="application/json", body=json.dumps({"status": "cancelled"}))
-            return
-        if path.startswith("/api/jobs/") and path.endswith("/tracklist"):
-            fmt = (parse_qs(parsed.query).get("format") or ["txt"])[0]
-            if fmt == "csv":
-                route.fulfill(
-                    status=200,
-                    content_type="text/csv; charset=utf-8",
-                    body="song,artist,pos,status,uri\nAfterhours Drive,Low Heat,12.0,recognized,\n",
-                )
-            else:
-                route.fulfill(
-                    status=200,
-                    content_type="text/plain; charset=utf-8",
-                    body="12.0s  Afterhours Drive - Low Heat [recognized]\n",
-                )
-            return
-        if path == "/login":
-            mock_state.authenticated = True
-            route.fulfill(status=302, headers={"Location": "/"})
-            return
-        if path == "/callback":
-            mock_state.authenticated = True
-            route.fulfill(status=302, headers={"Location": "/"})
-            return
-
         route.continue_()
 
     context.route("**/*", handle_route)
 
 
-def _check_no_horizontal_overflow(page, viewport_name: str):
+def _assert_no_horizontal_overflow(page, label: str) -> None:
     metrics = page.evaluate(
         "() => ({scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth})"
     )
     if metrics["scrollWidth"] > metrics["innerWidth"] + 1:
         raise AssertionError(
-            f"[{viewport_name}] Horizontal overflow detected: "
+            f"[{label}] Horizontal overflow detected: "
             f"scrollWidth={metrics['scrollWidth']} > innerWidth={metrics['innerWidth']}"
         )
 
 
-def _run_viewport_suite(browser, base_url: str, viewport_name: str, vp_cfg: dict,
-                        *, mock_api: bool, self_test: bool) -> dict:
+def _resolve_url_via_ui(page, url: str) -> None:
+    url_input = page.locator("#urlInput")
+    url_input.fill(url)
+    with page.expect_response(lambda r: r.url.endswith("/api/resolve") and r.request.method == "POST"):
+        page.locator("#resolveBtn").click()
+
+
+def _run_viewport_acceptance(browser, base_url: str, viewport_name: str, vp_cfg: dict) -> dict:
     blocked_urls: list[str] = []
     page_errors: list[str] = []
     console_errors: list[str] = []
+    sse_seen = {"count": 0}
 
     context = browser.new_context(
         viewport={"width": vp_cfg["width"], "height": vp_cfg["height"]},
         is_mobile=vp_cfg["is_mobile"],
         has_touch=vp_cfg["has_touch"],
     )
-    _install_route_guards(context, mock_api=mock_api, blocked_urls=blocked_urls)
+    _install_loopback_guard(context, blocked_urls)
     page = context.new_page()
     page.on("pageerror", lambda err: page_errors.append(str(err)))
     page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
 
-    try:
-        # 1. Load homepage & verify layout + no horizontal overflow
-        resp = page.goto(base_url, wait_until="networkidle", timeout=15000)
-        assert resp is not None and resp.status == 200, f"Unexpected HTTP status: {resp and resp.status}"
-        _check_no_horizontal_overflow(page, viewport_name)
+    def _on_response(resp):
+        if "/api/jobs/" in resp.url and "/events" in resp.url and resp.status == 200:
+            sse_seen["count"] += 1
 
-        url_input = page.locator('[data-testid="url-input"], input[type="url"], input[type="text"]').first
+    page.on("response", _on_response)
+
+    try:
+        # 1. Load real web/static/index.html + styles.css + app.js
+        resp = page.goto(base_url, wait_until="networkidle", timeout=15000)
+        assert resp is not None and resp.status == 200, f"Unexpected status: {resp and resp.status}"
+        _assert_no_horizontal_overflow(page, f"{viewport_name}:initial")
+
+        # Verify key controls visible & inside viewport
+        url_input = page.locator("#urlInput")
         url_input.wait_for(state="visible", timeout=5000)
         box = url_input.bounding_box()
         assert box is not None and box["width"] > 80 and box["x"] + box["width"] <= vp_cfg["width"] + 1, (
-            f"[{viewport_name}] URL input clipped or invisible: {box}"
+            f"[{viewport_name}] #urlInput clipped: {box}"
         )
 
-        # 2. Verify auth status + resolve flow
-        resolve_btn = page.locator('[data-testid="resolve-btn"], button:has-text("解析"), button:has-text("Resolve")').first
-        resolve_btn.wait_for(state="visible", timeout=5000)
+        # Wait for initial /api/auth/status rendering
+        page.wait_for_function(
+            "() => document.getElementById('authBadgeText').textContent.includes('未登入')",
+            timeout=5000,
+        )
+        page.locator("#loginBtn").wait_for(state="visible", timeout=5000)
 
-        # 2a. YouTube URL -> 4 actions
-        url_input.fill("https://www.youtube.com/watch?v=qaDemo123")
-        resolve_btn.click()
-        if self_test:
-            page.locator('[data-testid="action-shazam"]').wait_for(state="visible", timeout=5000)
-            for act in YOUTUBE_ACTIONS:
-                assert page.locator(f'[data-testid="action-{act}"]').is_visible(), f"Missing action {act}"
+        # 2. Local OAuth login flow (/login -> cookie -> /callback -> /?auth=success)
+        page.locator("#loginBtn").click()
+        page.wait_for_function(
+            "() => document.getElementById('authBadgeText').textContent.includes('已授權')",
+            timeout=8000,
+        )
+        page.locator("#logoutBtn").wait_for(state="visible", timeout=5000)
+        assert page.locator("#optSpotify").is_checked(), f"[{viewport_name}] #optSpotify should be checked after login"
 
-            # 2b. Spotify URL -> download only
-            url_input.fill("https://open.spotify.com/playlist/qaExample")
-            resolve_btn.click()
-            page.wait_for_function(
-                "() => document.querySelector('[data-testid=\"platform-info\"]').textContent.includes('spotify')",
-                timeout=5000,
-            )
-            page.locator('[data-testid="action-download"]').wait_for(state="visible", timeout=5000)
-            assert page.locator('[data-testid="action-shazam"]').count() == 0
+        # 3. Resolve flow: YouTube (4 actions), Spotify (1 action), Spoofed (error + hidden)
+        _resolve_url_via_ui(page, YOUTUBE_FAST_URL)
+        page.wait_for_function(
+            "() => document.getElementById('platformBadge').textContent.trim() === 'YouTube'",
+            timeout=5000,
+        )
+        action_cards = page.locator("#actionGrid .action-card")
+        assert action_cards.count() == 4, f"[{viewport_name}] Expected 4 YouTube actions, got {action_cards.count()}"
 
-            # 2c. Unsupported URL -> graceful message, 0 action buttons
-            url_input.fill("https://unsupported.example/track")
-            resolve_btn.click()
-            page.wait_for_function(
-                "() => document.querySelector('[data-testid=\"platform-info\"]').textContent.includes('不支援')",
-                timeout=5000,
-            )
-            assert page.locator('[data-testid="actions-bar"] button').count() == 0
+        _resolve_url_via_ui(page, SPOTIFY_URL)
+        page.wait_for_function(
+            "() => document.getElementById('platformBadge').textContent.trim() === 'Spotify'",
+            timeout=5000,
+        )
+        assert action_cards.count() == 1, f"[{viewport_name}] Expected 1 Spotify action, got {action_cards.count()}"
 
-            # 3. Start Shazam job + verify SSE progress, song table, logs, and completion
-            url_input.fill("https://www.youtube.com/watch?v=qaMixFast")
-            resolve_btn.click()
-            page.locator('[data-testid="action-shazam"]').wait_for(state="visible", timeout=5000)
-            page.locator('[data-testid="action-shazam"]').click()
-            page.wait_for_function(
-                "() => document.querySelector('[data-testid=\"job-status\"]').textContent.trim() === 'completed'",
-                timeout=8000,
-            )
-            assert "100%" in page.locator('[data-testid="progress-meta"]').inner_text()
-            assert "Afterhours Drive" in page.locator('[data-testid="songs-table"]').inner_text()
-            assert "In The Sun" in page.locator('[data-testid="songs-table"]').inner_text()
-            assert "Completed" in page.locator('[data-testid="log-box"]').inner_text()
-            _check_no_horizontal_overflow(page, f"{viewport_name}:results")
+        _resolve_url_via_ui(page, SPOOFED_URL)
+        page.wait_for_function(
+            "() => document.getElementById('resolveHint').textContent.includes('無法辨識')",
+            timeout=5000,
+        )
+        assert page.locator("#actionSection").is_hidden(), f"[{viewport_name}] #actionSection should hide on invalid URL"
 
-            # 4. Verify tracklist txt & csv endpoints through browser context
-            txt_href = page.locator('[data-testid="download-txt"]').get_attribute("href")
-            csv_href = page.locator('[data-testid="download-csv"]').get_attribute("href")
-            txt_resp = context.request.get(base_url.rstrip("/") + txt_href)
-            csv_resp = context.request.get(base_url.rstrip("/") + csv_href)
-            assert txt_resp.status == 200 and "Afterhours Drive" in txt_resp.text()
-            assert csv_resp.status == 200 and "song,artist" in csv_resp.text() and "Afterhours Drive" in csv_resp.text()
+        # 4. Start Shazam job + live SSE progress + rendered song results & XSS check
+        _resolve_url_via_ui(page, YOUTUBE_FAST_URL)
+        shazam_card = page.locator("#actionGrid .action-card", has_text="聲紋辨識")
+        shazam_card.wait_for(state="visible", timeout=5000)
+        shazam_card.click()
+        page.locator("#serviceOptions").wait_for(state="visible", timeout=5000)
+        page.locator("#playlistNameInput").fill("QA Acceptance Mix")
+        page.locator("#optFine").check()
 
-            # 5. Start slow job + click Cancel
-            url_input.fill("https://www.youtube.com/watch?v=slowJobTest")
-            with page.expect_response(lambda r: r.url.endswith("/api/resolve") and r.status == 200):
-                resolve_btn.click()
-            page.locator('[data-testid="action-shazam"]').click()
-            page.wait_for_function(
-                "() => document.querySelector('[data-testid=\"progress-meta\"]').textContent.includes('15%')",
-                timeout=5000,
-            )
-            page.locator('[data-testid="cancel-btn"]').click()
-            page.wait_for_function(
-                "() => document.querySelector('[data-testid=\"job-status\"]').textContent.trim() === 'cancelled'",
-                timeout=5000,
-            )
+        with page.expect_response(lambda r: r.url.endswith("/api/jobs") and r.request.method == "POST"):
+            page.locator("#startJobBtn").click()
 
-            # 6. Verify OAuth /login -> /callback -> authenticated=true (all local)
-            page.wait_for_function(
-                "() => document.querySelector('[data-testid=\"auth-status\"]').textContent.includes('未登入')",
-                timeout=5000,
-            )
-            page.locator('[data-testid="login-link"]').click()
-            page.wait_for_load_state("networkidle")
-            page.wait_for_function(
-                "() => document.querySelector('[data-testid=\"auth-status\"]').textContent.includes('已登入')",
-                timeout=5000,
-            )
-        else:
-            # Generic post-merge smoke assertions for real Web GUI
-            page.wait_for_timeout(300)
-            _check_no_horizontal_overflow(page, f"{viewport_name}:post-resolve")
+        page.locator("#jobSection").wait_for(state="visible", timeout=5000)
+        page.wait_for_function(
+            "() => document.getElementById('jobStatusBadge').textContent.trim() === '已完成'",
+            timeout=10000,
+        )
+        assert page.locator("#metricPct").inner_text().strip() == "100%"
+        assert page.locator("#metricHits").inner_text().strip() == "2"
+        assert page.locator("#songsCountBadge").inner_text().strip() == "2 首"
+        assert page.locator("#songsBody tr").count() == 2
+        songs_text = page.locator("#songsBody").inner_text()
+        assert "Afterhours Drive" in songs_text and "Low Heat" in songs_text
+        assert "Safe Artist" in songs_text
 
-        assert not blocked_urls, f"[{viewport_name}] Attempted external network requests: {blocked_urls}"
-        assert not page_errors, f"[{viewport_name}] Unhandled JS page errors: {page_errors}"
+        # Verify XSS payload was rendered purely as text (zero injected <img> / window.__xss)
+        xss_state = page.evaluate(
+            "() => ({imgs: document.querySelectorAll('#songsBody img').length, xssFlag: Boolean(window.__xss)})"
+        )
+        assert xss_state == {"imgs": 0, "xssFlag": False}, f"[{viewport_name}] XSS guard failed: {xss_state}"
+
+        # Verify Spotify playlist banner & logs
+        page.locator("#playlistBanner").wait_for(state="visible", timeout=5000)
+        assert page.locator("#playlistLink").get_attribute("href") == "https://open.spotify.com/playlist/qaMockPlaylist123"
+        assert page.locator("#logConsole .log-line").count() >= 2
+        assert sse_seen["count"] >= 1, f"[{viewport_name}] Expected live SSE connection to /events"
+        _assert_no_horizontal_overflow(page, f"{viewport_name}:results")
+
+        # 5. Export verification (TXT & CSV + CSV formula sanitization)
+        txt_href = page.locator("#exportTxtBtn").get_attribute("href")
+        csv_href = page.locator("#exportCsvBtn").get_attribute("href")
+        assert txt_href and "format=txt" in txt_href
+        assert csv_href and "format=csv" in csv_href
+
+        txt_resp = context.request.get(base_url.rstrip("/") + txt_href)
+        csv_resp = context.request.get(base_url.rstrip("/") + csv_href)
+        assert txt_resp.status == 200
+        assert "attachment;" in (txt_resp.headers.get("content-disposition") or "")
+        assert "Afterhours Drive - Low Heat" in txt_resp.text()
+        assert csv_resp.status == 200
+        csv_body = csv_resp.text()
+        assert csv_body.startswith("pos,song,artist,status,uri,spotify_url")
+        assert "'=HYPERLINK" in csv_body, f"[{viewport_name}] CSV formula injection protection missing"
+
+        # 6. Cancel flow on slow running job
+        _resolve_url_via_ui(page, YOUTUBE_CANCEL_URL)
+        page.locator("#actionGrid .action-card", has_text="聲紋辨識").click()
+        with page.expect_response(lambda r: r.url.endswith("/api/jobs") and r.request.method == "POST"):
+            page.locator("#startJobBtn").click()
+
+        page.wait_for_function(
+            "() => document.getElementById('jobStatusBadge').textContent.trim() === '執行中'"
+            " && document.getElementById('metricPct').textContent.trim() === '20%'"
+            " && document.getElementById('metricEta').textContent.trim() === '03:00'",
+            timeout=8000,
+        )
+        cancel_btn = page.locator("#cancelJobBtn")
+        cancel_btn.wait_for(state="visible", timeout=5000)
+        with page.expect_response(lambda r: "/cancel" in r.url and r.request.method == "POST"):
+            cancel_btn.click()
+
+        page.wait_for_function(
+            "() => document.getElementById('jobStatusBadge').textContent.trim() === '已取消'",
+            timeout=8000,
+        )
+        assert cancel_btn.is_hidden(), f"[{viewport_name}] #cancelJobBtn should hide after cancellation"
+        _assert_no_horizontal_overflow(page, f"{viewport_name}:cancelled")
+
+        # 7. History list & Logout
+        page.locator("#historySection").wait_for(state="visible", timeout=5000)
+        assert page.locator("#historyList .history-item").count() >= 2
+        with page.expect_response(lambda r: r.url.endswith("/api/auth/logout") and r.request.method == "POST"):
+            page.locator("#logoutBtn").click()
+        page.wait_for_function(
+            "() => document.getElementById('authBadgeText').textContent.includes('未登入')",
+            timeout=5000,
+        )
+
+        assert not blocked_urls, f"[{viewport_name}] Blocked external network attempts: {blocked_urls}"
+        assert not page_errors, f"[{viewport_name}] Unhandled page errors: {page_errors}"
         assert not console_errors, f"[{viewport_name}] Browser console errors: {console_errors}"
         return {
             "viewport": viewport_name,
             "width": vp_cfg["width"],
             "height": vp_cfg["height"],
             "status": "passed",
+            "sse_connections": sse_seen["count"],
             "blocked_external_requests": 0,
         }
     finally:
         context.close()
 
 
-def run_acceptance(*, base_url: str | None = None, self_test: bool = False,
-                   mock_api: bool = True, executable_path: str | None = None) -> list[dict]:
+def run_acceptance(*, base_url: str | None = None, executable_path: str | None = None) -> dict:
+    """Run full Desktop, Tablet, and Mobile acceptance suite against real web/static UI."""
     from playwright.sync_api import sync_playwright
-
-    if not self_test and not base_url:
-        raise ValueError("Specify --self-test or --base-url http://127.0.0.1:<port>")
 
     if base_url:
         parsed = urlsplit(base_url)
         if (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
             raise ValueError(f"Refusing non-loopback target URL: {base_url}")
 
-    server = None
-    mock_state = None
-    with qa_env.isolated_workspace():
+    with qa_env.staged_integrated_env() as staged:
+        server = None
+        server_thread = None
+        app = None
         try:
-            if self_test:
-                server, mock_state, target_url = start_mock_server()
-                effective_mock_api = False  # local mock server already serves mock API/SSE
+            if base_url:
+                target_url = base_url.rstrip("/")
+                mode = "external-loopback"
             else:
-                target_url = base_url
-                effective_mock_api = mock_api
+                server, server_thread, target_url, app = _start_staged_web_server(staged)
+                mode = f"staged({staged['core_origin']}+{staged['web_origin']})"
 
             exe = _detect_browser_executable(executable_path)
-            launch_kwargs = {"headless": True}
+            launch_kwargs: dict[str, Any] = {"headless": True}
             if exe:
                 launch_kwargs["executable_path"] = exe
 
@@ -717,56 +478,49 @@ def run_acceptance(*, base_url: str | None = None, self_test: bool = False,
                 try:
                     browser = pw.chromium.launch(**launch_kwargs)
                 except Exception:
-                    # Fallback to default Playwright Chromium if auto-detected path failed
                     if "executable_path" in launch_kwargs and not executable_path:
                         browser = pw.chromium.launch(headless=True)
                     else:
                         raise
                 try:
                     for vp_name, vp_cfg in VIEWPORTS.items():
-                        if mock_state is not None:
-                            mock_state.authenticated = False
-                        res = _run_viewport_suite(
-                            browser,
-                            target_url,
-                            vp_name,
-                            vp_cfg,
-                            mock_api=effective_mock_api,
-                            self_test=self_test,
-                        )
+                        # Reset auth cache between viewports so each viewport verifies full login/logout
+                        if app is not None:
+                            app.state.auth_manager.logout()
+                        res = _run_viewport_acceptance(browser, target_url, vp_name, vp_cfg)
                         results.append(res)
                 finally:
                     browser.close()
-            return results
+
+            return {
+                "mode": mode,
+                "core_source": staged["core_origin"],
+                "web_source": staged["web_origin"],
+                "results": results,
+            }
         finally:
             if server is not None:
-                server.shutdown()
-                server.server_close()
+                server.should_exit = True
+            if server_thread is not None:
+                server_thread.join(timeout=5.0)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Offline Playwright mobile & desktop acceptance runner")
-    parser.add_argument("--self-test", action="store_true", help="Run against built-in local mock API/SSE server")
-    parser.add_argument("--base-url", help="Local loopback base URL of merged Web GUI (e.g. http://127.0.0.1:8888)")
-    parser.add_argument("--mock-api", action="store_true", default=True, help="Intercept /api/* with mock routes (default: True)")
-    parser.add_argument("--no-mock-api", dest="mock_api", action="store_false", help="Use local server's own mocked API")
-    parser.add_argument("--executable-path", help="Optional path to local Chrome/Chromium binary")
+    parser = argparse.ArgumentParser(
+        description="Offline Playwright Desktop / Tablet / Mobile acceptance runner for real web/static UI"
+    )
+    parser.add_argument(
+        "--base-url",
+        help="Optional local loopback URL of an already-running Web GUI (e.g. http://127.0.0.1:8888)",
+    )
+    parser.add_argument(
+        "--executable-path",
+        help="Optional path to local Chrome/Chromium binary",
+    )
     args = parser.parse_args(argv)
 
-    if not args.self_test and not args.base_url:
-        app_obj, reason = qa_env.discover_web_app()
-        if app_obj is None:
-            print(f"[SKIP] {reason}")
-            print("Run with --self-test now, or pass --base-url http://127.0.0.1:8888 after merging web-gui.")
-            return 0
-
-    results = run_acceptance(
-        base_url=args.base_url,
-        self_test=args.self_test,
-        mock_api=args.mock_api,
-        executable_path=args.executable_path,
-    )
-    print(json.dumps({"results": results}, ensure_ascii=False, indent=2))
+    summary = run_acceptance(base_url=args.base_url, executable_path=args.executable_path)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
 

@@ -1,8 +1,14 @@
-"""Shared offline QA isolation helpers for yt-spotify-tool.
+"""Shared offline QA isolation & temporary staging helpers for yt-spotify-tool.
 
 All QA tests run inside an isolated temporary HOME/CWD, with credential
 environment variables scrubbed, cache directories redirected to temp folders,
 and non-loopback network connections blocked at the socket layer.
+
+For pre-merge integration & Playwright GUI verification, `staged_integrated_env`
+copies only pure source files (never config.py, .env, .cache, or user data) from
+the current repo (if merged) or read-only sibling worktrees (`core-opt`, `web-gui`)
+into an isolated temporary directory paired with a synthetic credential-free
+`config.py`.
 """
 
 from __future__ import annotations
@@ -12,6 +18,7 @@ import importlib
 import importlib.util
 import os
 from pathlib import Path
+import shutil
 import socket
 import sys
 import tempfile
@@ -26,13 +33,54 @@ SECRET_ENV_VARS = (
     "SPOTIFY_CLIENT_ID",
     "SPOTIFY_CLIENT_SECRET",
     "SPOTIFY_REDIRECT_URI",
+    "SPOTIFY_SCOPE_WRITE",
+    "SPOTIFY_TOKEN_CACHE",
     "SPOTIPY_CLIENT_ID",
     "SPOTIPY_CLIENT_SECRET",
     "SPOTIPY_REDIRECT_URI",
     "SPOTIPY_CACHE",
+    "YT_TOOL_WEB",
 )
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", ""}
+
+# Pure Python modules staged from core-opt (or local merged repo). Never includes config.py.
+_CORE_STAGE_FILES = (
+    "music.py",
+    "service.py",
+    "progress.py",
+    "youtube_cards.py",
+    "audio_source.py",
+    "recognizer.py",
+    "spotify_client.py",
+    "utils.py",
+    "waterfall.py",
+    "slicer.py",
+    "cover_match.py",
+    "shazam_pipeline.py",
+)
+
+# Module names swapped/restored during staged_integrated_env so tests remain isolated.
+_STAGED_MODULE_NAMES = (
+    "config",
+    "music",
+    "service",
+    "progress",
+    "youtube_cards",
+    "audio_source",
+    "recognizer",
+    "spotify_client",
+    "utils",
+    "waterfall",
+    "slicer",
+    "cover_match",
+    "shazam_pipeline",
+    "web",
+    "web.app",
+    "web.auth",
+    "web.jobs",
+    "web.security",
+)
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -87,6 +135,7 @@ def isolated_workspace():
         xdg_cfg = tmp_root / "xdg_config"
         xdg_cache = tmp_root / "xdg_cache"
         shazam_cache = tmp_root / "shazam_cache"
+        yt_cache = tmp_root / "yt_cache"
         for d in (home_dir, work_dir, xdg_cfg, xdg_cache):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -105,14 +154,22 @@ def isolated_workspace():
 
             if "config" in sys.modules:
                 cfg = sys.modules["config"]
+                token_cache = tmp_root / "spotify_token_cache.json"
                 patches.extend([
                     patch.object(cfg, "SHAZAM_CACHE_DIR", str(shazam_cache), create=True),
+                    patch.object(cfg, "YT_MUSIC_CACHE_DIR", str(yt_cache), create=True),
                     patch.object(cfg, "ACRCLOUD_HOST", "", create=True),
                     patch.object(cfg, "ACRCLOUD_ACCESS_KEY", "", create=True),
                     patch.object(cfg, "ACRCLOUD_ACCESS_SECRET", "", create=True),
                     patch.object(cfg, "SPOTIFY_CLIENT_ID", "qa-dummy-client-id", create=True),
                     patch.object(cfg, "SPOTIFY_CLIENT_SECRET", "qa-dummy-client-secret", create=True),
                 ])
+                if hasattr(cfg, "get_shazam_cache_dir"):
+                    patches.append(patch.object(cfg, "get_shazam_cache_dir", return_value=str(shazam_cache)))
+                if hasattr(cfg, "get_yt_cache_dir"):
+                    patches.append(patch.object(cfg, "get_yt_cache_dir", return_value=str(yt_cache)))
+                if hasattr(cfg, "get_spotify_token_cache"):
+                    patches.append(patch.object(cfg, "get_spotify_token_cache", return_value=str(token_cache)))
             if "recognizer" in sys.modules:
                 rec = sys.modules["recognizer"]
                 patches.append(
@@ -128,6 +185,7 @@ def isolated_workspace():
                         "home": home_dir,
                         "work": work_dir,
                         "shazam_cache": shazam_cache,
+                        "yt_cache": yt_cache,
                     }
                 finally:
                     for p in reversed(patches):
@@ -153,51 +211,181 @@ def load_script_module(filename: str, module_name: str):
     return mod
 
 
-def discover_service_module():
-    """Locate service.py with async run_job if present in the workspace."""
-    if not (REPO_ROOT / "service.py").exists():
-        return None, "PENDING INTEGRATION: service.py is not yet present on this branch"
-    try:
-        mod = importlib.import_module("service")
-    except Exception as exc:
-        return None, f"PENDING INTEGRATION: failed to import service.py ({exc})"
-    if not hasattr(mod, "run_job"):
-        return None, "PENDING INTEGRATION: service.py does not expose run_job"
-    return mod, None
+def resolve_core_source_dir() -> tuple[Path, str]:
+    """Return (dir, origin_label) for latest core modules (local merged repo or read-only sibling)."""
+    env_override = os.environ.get("YT_QA_CORE_DIR", "").strip()
+    if env_override:
+        p = Path(env_override).resolve()
+        if (p / "service.py").is_file():
+            return p, f"env:{p.name}"
 
+    if (REPO_ROOT / "service.py").is_file():
+        return REPO_ROOT, "local"
 
-def discover_web_app():
-    """Locate FastAPI web app via YT_QA_WEB_APP=module:attr or standard candidate names."""
-    override = os.environ.get("YT_QA_WEB_APP", "").strip()
-    candidates: list[tuple[str, str]] = []
-    if override and ":" in override:
-        mod_name, attr_name = override.split(":", 1)
-        candidates.append((mod_name.strip(), attr_name.strip()))
-    candidates.extend([
-        ("web", "app"),
-        ("app", "app"),
-        ("server", "app"),
-        ("web_app", "app"),
-        ("web.app", "app"),
-        ("gui", "app"),
-    ])
+    for sibling_name in ("gui-acceptance", "core-opt"):
+        sibling = REPO_ROOT.parent / sibling_name
+        if (sibling / "service.py").is_file():
+            return sibling, f"sibling:{sibling_name}"
 
-    for mod_name, attr_name in candidates:
-        parts = mod_name.split(".")
-        file_candidate = REPO_ROOT.joinpath(*parts).with_suffix(".py")
-        pkg_candidate = REPO_ROOT.joinpath(*parts, "__init__.py")
-        if not (file_candidate.exists() or pkg_candidate.exists()):
-            continue
-        try:
-            mod = importlib.import_module(mod_name)
-        except Exception as exc:
-            return None, f"PENDING INTEGRATION: failed to import {mod_name} ({exc})"
-        app_obj = getattr(mod, attr_name, None)
-        if app_obj is not None:
-            return app_obj, None
-
-    return (
-        None,
-        "PENDING INTEGRATION: Web FastAPI app module (web.py / app.py / server.py / web/app.py) "
-        "is not yet present on this branch",
+    raise FileNotFoundError(
+        "Cannot locate core source (service.py) in local workspace or sibling worktrees."
     )
+
+
+def resolve_web_source_dir() -> tuple[Path, str]:
+    """Return (dir, origin_label) for web package & static assets (local merged repo or read-only sibling)."""
+    env_override = os.environ.get("YT_QA_WEB_DIR", "").strip()
+    if env_override:
+        p = Path(env_override).resolve()
+        if (p / "web" / "app.py").is_file():
+            return p, f"env:{p.name}"
+
+    if (REPO_ROOT / "web" / "app.py").is_file():
+        return REPO_ROOT, "local"
+
+    for sibling_name in ("gui-acceptance", "web-gui"):
+        sibling = REPO_ROOT.parent / sibling_name
+        if (sibling / "web" / "app.py").is_file():
+            return sibling, f"sibling:{sibling_name}"
+
+    raise FileNotFoundError(
+        "Cannot locate web source (web/app.py & web/static) in local workspace or sibling worktrees."
+    )
+
+
+def _synthetic_config_source(shazam_cache: Path, yt_cache: Path, token_cache: Path) -> str:
+    """Return a completely synthetic, credential-free config.py for temp staging."""
+    return f'''"""Synthetic offline QA config (never reads .env or real credentials)."""
+import os
+
+SPOTIFY_CLIENT_ID = ""
+SPOTIFY_CLIENT_SECRET = ""
+SPOTIFY_REDIRECT_URI = "http://127.0.0.1:8888/callback"
+SPOTIFY_SCOPE_WRITE = "playlist-modify-public playlist-modify-private playlist-read-private"
+SHAZAM_CACHE_DIR = {str(shazam_cache)!r}
+YT_MUSIC_CACHE_DIR = {str(yt_cache)!r}
+SOUNDCLOUD_ENABLED = False
+ACRCLOUD_HOST = ""
+ACRCLOUD_ACCESS_KEY = ""
+ACRCLOUD_ACCESS_SECRET = ""
+
+
+def is_web_mode() -> bool:
+    return os.environ.get("YT_TOOL_WEB", "").strip().lower() in ("1", "true", "yes")
+
+
+def get_shazam_cache_dir() -> str:
+    return SHAZAM_CACHE_DIR
+
+
+def get_yt_cache_dir() -> str:
+    return YT_MUSIC_CACHE_DIR
+
+
+def get_spotify_client_id() -> str:
+    return os.environ.get("SPOTIFY_CLIENT_ID", SPOTIFY_CLIENT_ID)
+
+
+def get_spotify_client_secret() -> str:
+    return os.environ.get("SPOTIFY_CLIENT_SECRET", SPOTIFY_CLIENT_SECRET)
+
+
+def get_spotify_redirect_uri() -> str:
+    return os.environ.get("SPOTIFY_REDIRECT_URI", SPOTIFY_REDIRECT_URI)
+
+
+def get_spotify_token_cache() -> str:
+    return os.environ.get("SPOTIFY_TOKEN_CACHE", {str(token_cache)!r})
+
+
+def get_acrcloud_config() -> tuple[str, str, str]:
+    return (
+        os.environ.get("ACRCLOUD_HOST", ""),
+        os.environ.get("ACRCLOUD_ACCESS_KEY", ""),
+        os.environ.get("ACRCLOUD_ACCESS_SECRET", ""),
+    )
+
+
+def is_soundcloud_enabled() -> bool:
+    return SOUNDCLOUD_ENABLED
+'''
+
+
+def _copy_web_tree(src_web_dir: Path, dst_web_dir: Path) -> None:
+    """Copy web/ package & static/ assets excluding __pycache__ and dotfiles."""
+    def _ignore(_directory: str, names: list[str]) -> set[str]:
+        return {n for n in names if n == "__pycache__" or n.endswith(".pyc") or n.startswith(".")}
+
+    shutil.copytree(src_web_dir, dst_web_dir, ignore=_ignore)
+
+
+@contextmanager
+def staged_integrated_env():
+    """Stage pure core + web source files into an isolated temp directory with synthetic config.
+
+    Never reads or copies real config.py, .env, .cache, or user downloads, and never
+    modifies sibling worktrees. Restores sys.path and sys.modules cleanly on exit.
+    """
+    core_dir, core_origin = resolve_core_source_dir()
+    web_dir, web_origin = resolve_web_source_dir()
+
+    with isolated_workspace() as env:
+        stage_dir = env["root"] / "stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        token_cache = env["root"] / "spotify_token_cache.json"
+
+        # Copy pure core Python modules (never config.py / .env / .cache)
+        for fname in _CORE_STAGE_FILES:
+            src = core_dir / fname
+            if src.is_file():
+                shutil.copy2(src, stage_dir / fname)
+
+        # Copy real web package & web/static HTML/JS/CSS
+        _copy_web_tree(web_dir / "web", stage_dir / "web")
+
+        # Write synthetic credential-free config.py
+        (stage_dir / "config.py").write_text(
+            _synthetic_config_source(env["shazam_cache"], env["yt_cache"], token_cache),
+            encoding="utf-8",
+        )
+
+        saved_path = list(sys.path)
+        saved_modules = {name: sys.modules.get(name) for name in _STAGED_MODULE_NAMES}
+
+        try:
+            for name in _STAGED_MODULE_NAMES:
+                sys.modules.pop(name, None)
+            sys.path.insert(0, str(stage_dir))
+            importlib.invalidate_caches()
+
+            staged_config = importlib.import_module("config")
+            staged_music = importlib.import_module("music")
+            staged_service = importlib.import_module("service")
+            staged_web_security = importlib.import_module("web.security")
+            staged_web_auth = importlib.import_module("web.auth")
+            staged_web_jobs = importlib.import_module("web.jobs")
+            staged_web_app = importlib.import_module("web.app")
+
+            yield {
+                **env,
+                "stage_dir": stage_dir,
+                "token_cache": token_cache,
+                "core_origin": core_origin,
+                "web_origin": web_origin,
+                "config": staged_config,
+                "music": staged_music,
+                "service": staged_service,
+                "web_security": staged_web_security,
+                "web_auth": staged_web_auth,
+                "web_jobs": staged_web_jobs,
+                "web_app": staged_web_app,
+            }
+        finally:
+            sys.path[:] = saved_path
+            for name in _STAGED_MODULE_NAMES:
+                prev = saved_modules.get(name)
+                if prev is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = prev
+            importlib.invalidate_caches()

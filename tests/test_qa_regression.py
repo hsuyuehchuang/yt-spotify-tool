@@ -109,19 +109,35 @@ class PlatformAndCLIRegressionTests(OfflineQATestCase):
             with self.subTest(url=bad):
                 self.assertIsNone(music.detect_platform(bad))
 
-    @unittest.expectedFailure
-    def test_03_detect_platform_spoofed_non_instagram_hosts_known_gap(self):
-        """Known pre-merge defect: music.detect_platform only enforces hostname
-        boundary for instagram.com; non-Instagram platforms use substring match.
-        """
-        for spoofed in (
-            "https://evil.example/?redirect=spotify.com",
-            "https://youtube.com.evil.example/watch?v=1",
-            "https://evil.example/bandcamp.com/album/x",
-            "https://soundcloud.com.evil.example/a/b",
-        ):
-            with self.subTest(url=spoofed):
-                self.assertIsNone(music.detect_platform(spoofed))
+    def test_03_detect_platform_strict_hostname_boundary_and_actions(self):
+        """Verify updated music.py enforces strict host boundaries across all 5 platforms."""
+        with qa_env.staged_integrated_env() as staged:
+            smusic = staged["music"]
+            for spoofed in (
+                "https://evil.example/?redirect=spotify.com",
+                "https://youtube.com.evil.example/watch?v=1",
+                "https://evil.example/bandcamp.com/album/x",
+                "https://soundcloud.com.evil.example/a/b",
+                "https://instagram.com.evil.example/reel/1",
+                "https://user:pass@www.youtube.com/watch?v=1",
+                "ftp://www.youtube.com/watch?v=1",
+                "https://www.youtube.com/watch?v=1\n--inject",
+            ):
+                with self.subTest(url=spoofed):
+                    self.assertIsNone(smusic.detect_platform(spoofed))
+
+            # Verify resolve_url & build_command action-name routing on updated music.py
+            yt_res = smusic.resolve_url("https://youtu.be/abc123")
+            self.assertEqual(yt_res["platform"], "youtube")
+            self.assertEqual(yt_res["actions"], ["download", "scrape_download", "cards", "shazam"])
+
+            sp_res = smusic.resolve_url("https://open.spotify.com/playlist/xyz")
+            self.assertEqual(sp_res, {"platform": "spotify", "actions": ["download"]})
+            self.assertIsNone(smusic.build_command("https://open.spotify.com/playlist/xyz", "shazam"))
+
+            cmd_cards = smusic.build_command("https://youtu.be/abc123", "cards", "My Cards")
+            self.assertEqual(Path(cmd_cards[1]).name, "yt-to-spotify.py")
+            self.assertEqual(cmd_cards[2:], ["https://youtu.be/abc123", "My Cards"])
 
     def test_04_music_build_command_youtube_choices_and_playlist_name(self):
         url = "https://www.youtube.com/watch?v=testvid"
@@ -276,7 +292,7 @@ class SpotifyPaginationAndDedupRegressionTests(OfflineQATestCase):
             "New Track": {"uri": "spotify:track:new1", "name": "New Track", "artists": [{"name": "DJ B"}]},
         }
 
-        def fake_search(_sp, song, artist):
+        def fake_search(_sp, song, artist, **_kwargs):
             return catalog.get(song)
 
         songs = [
@@ -314,6 +330,14 @@ class SpotifyPaginationAndDedupRegressionTests(OfflineQATestCase):
 
     def test_11_spotify_to_mp3_pagination_and_existing_file_skip(self):
         with (
+            patch.dict(
+                os.environ,
+                {
+                    "SPOTIFY_CLIENT_ID": "qa-dummy-client-id",
+                    "SPOTIFY_CLIENT_SECRET": "qa-dummy-client-secret",
+                    "SPOTIFY_TOKEN_CACHE": str(self.env["root"] / "spotify_cache.json"),
+                },
+            ),
             patch.object(spotify_dl, "SpotifyOAuth"),
             patch.object(spotify_dl.spotipy, "Spotify") as mock_sp_cls,
         ):
@@ -707,61 +731,110 @@ class RecognitionAndPipelineRegressionTests(OfflineQATestCase):
         self.assertEqual(sink_no_sp.added, 0)
 
     def test_21_shazam_pipeline_cooldown_max_blocks_and_temp_cleanup(self):
-        # Verify _process_video cleans up temp audio file on RecognitionBlocked
-        temp_audio = self.env["work"] / "downloaded_vid.webm"
-        temp_audio.write_bytes(b"fake-audio")
-        tracklist = self.env["work"] / "t.txt"
-        tracklist.write_text("", encoding="utf-8")
-        sink = shazam_pipeline.TrackSink(str(tracklist), sp=None)
+        # Verify temp audio file cleanup on RecognitionBlocked, COOLDOWN_SEC cooldown,
+        # engine reset after cooldown, and early stop after MAX_CONSECUTIVE_BLOCKS.
+        if hasattr(shazam_pipeline, "_process_video"):
+            temp_audio = self.env["work"] / "downloaded_vid.webm"
+            temp_audio.write_bytes(b"fake-audio")
+            tracklist = self.env["work"] / "t.txt"
+            tracklist.write_text("", encoding="utf-8")
+            sink = shazam_pipeline.TrackSink(str(tracklist), sp=None)
+
+            async def blocked_scan(*_args, **_kwargs):
+                raise recognizer.RecognitionBlocked(reason="HTTP 429")
+
+            with (
+                patch.object(audio_source, "fetch_youtube_cards", return_value=[]),
+                patch.object(audio_source, "download_audio", return_value=str(temp_audio)),
+                patch.object(slicer, "probe_duration", return_value=120.0),
+                patch.object(shazam_pipeline, "scan_track", side_effect=blocked_scan),
+                redirect_stdout(StringIO()),
+            ):
+                outcome = asyncio.run(
+                    shazam_pipeline._process_video(
+                        1, 1, {"id": "v_blk", "title": "Blocked Video"},
+                        MagicMock(), sink, str(self.env["work"]), refresh=True, fine=False,
+                    )
+                )
+            self.assertEqual(outcome, "blocked")
+            self.assertFalse(temp_audio.exists())
+
+            videos = [{"id": f"v{i}", "title": f"Mix {i}"} for i in range(5)]
+            sleep_durations = []
+            processed = []
+
+            async def fake_sleep(sec):
+                sleep_durations.append(sec)
+
+            async def fake_process(i, total, v, rec, _sink, tmpdir, refresh, fine):
+                processed.append(v["id"])
+                return "blocked"
+
+            fake_engine = MagicMock(_disabled=True, _consecutive_fail=4)
+            fake_rec = MagicMock(engines=[fake_engine])
+
+            with (
+                patch.object(sys, "argv", ["shazam_pipeline.py", "https://youtu.be/list1", "TestList", "--no-spotify"]),
+                patch.object(audio_source, "parse_playlist", return_value=("ListTitle", videos)),
+                patch.object(shazam_pipeline, "_build_recognizer", return_value=fake_rec),
+                patch.object(shazam_pipeline, "_process_video", side_effect=fake_process),
+                patch.object(shazam_pipeline.asyncio, "sleep", side_effect=fake_sleep),
+                redirect_stdout(StringIO()),
+            ):
+                asyncio.run(shazam_pipeline.main())
+
+            self.assertEqual(len(processed), shazam_pipeline.MAX_CONSECUTIVE_BLOCKS)
+            self.assertEqual(
+                sleep_durations,
+                [shazam_pipeline.COOLDOWN_SEC] * (shazam_pipeline.MAX_CONSECUTIVE_BLOCKS - 1),
+            )
+            self.assertFalse(fake_engine._disabled)
+            self.assertEqual(fake_engine._consecutive_fail, 0)
+            return
+
+        # Merged service.py architecture: exercise full shazam_pipeline.main -> service.run_shazam_urls
+        import service as svc
+
+        videos = [{"id": f"v{i}", "title": f"Mix {i}"} for i in range(5)]
+        created_files: list[Path] = []
+        processed: list[str] = []
+        sleep_durations: list[float] = []
+
+        def fake_download(vid, dest_dir):
+            processed.append(vid)
+            p = Path(dest_dir) / f"{vid}.webm"
+            p.write_bytes(b"fake-audio")
+            created_files.append(p)
+            return str(p)
 
         async def blocked_scan(*_args, **_kwargs):
             raise recognizer.RecognitionBlocked(reason="HTTP 429")
 
-        with (
-            patch.object(audio_source, "fetch_youtube_cards", return_value=[]),
-            patch.object(audio_source, "download_audio", return_value=str(temp_audio)),
-            patch.object(slicer, "probe_duration", return_value=120.0),
-            patch.object(shazam_pipeline, "scan_track", side_effect=blocked_scan),
-            redirect_stdout(StringIO()),
-        ):
-            outcome = asyncio.run(
-                shazam_pipeline._process_video(
-                    1, 1, {"id": "v_blk", "title": "Blocked Video"},
-                    MagicMock(), sink, str(self.env["work"]), refresh=True, fine=False,
-                )
-            )
-        self.assertEqual(outcome, "blocked")
-        self.assertFalse(temp_audio.exists())
-
-        # Verify main() cools down COOLDOWN_SEC and stops after MAX_CONSECUTIVE_BLOCKS
-        videos = [{"id": f"v{i}", "title": f"Mix {i}"} for i in range(5)]
-        sleep_durations = []
-        processed = []
-
         async def fake_sleep(sec):
             sleep_durations.append(sec)
-
-        async def fake_process(i, total, v, rec, _sink, tmpdir, refresh, fine):
-            processed.append(v["id"])
-            return "blocked"
 
         fake_engine = MagicMock(_disabled=True, _consecutive_fail=4)
         fake_rec = MagicMock(engines=[fake_engine])
 
         with (
-            patch.object(sys, "argv", ["shazam_pipeline.py", "https://youtu.be/list1", "TestList", "--no-spotify"]),
+            patch.object(sys, "argv", ["shazam_pipeline.py", "https://youtu.be/list1", "TestList", "--no-spotify", "--refresh"]),
             patch.object(audio_source, "parse_playlist", return_value=("ListTitle", videos)),
-            patch.object(shazam_pipeline, "_build_recognizer", return_value=fake_rec),
-            patch.object(shazam_pipeline, "_process_video", side_effect=fake_process),
-            patch.object(shazam_pipeline.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(audio_source, "fetch_youtube_cards", return_value=[]),
+            patch.object(audio_source, "download_audio", side_effect=fake_download),
+            patch.object(slicer, "probe_duration", return_value=120.0),
+            patch.object(svc, "build_recognizer", return_value=fake_rec),
+            patch.object(svc, "scan_track", side_effect=blocked_scan),
+            patch.object(svc.asyncio, "sleep", side_effect=fake_sleep),
             redirect_stdout(StringIO()),
         ):
-            asyncio.run(shazam_pipeline.main())
+            rc = asyncio.run(shazam_pipeline.main())
 
-        self.assertEqual(len(processed), shazam_pipeline.MAX_CONSECUTIVE_BLOCKS)
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(processed), svc.MAX_CONSECUTIVE_BLOCKS)
+        self.assertTrue(created_files and all(not p.exists() for p in created_files))
         self.assertEqual(
             sleep_durations,
-            [shazam_pipeline.COOLDOWN_SEC] * (shazam_pipeline.MAX_CONSECUTIVE_BLOCKS - 1),
+            [svc.COOLDOWN_SEC] * (svc.MAX_CONSECUTIVE_BLOCKS - 1),
         )
         self.assertFalse(fake_engine._disabled)
         self.assertEqual(fake_engine._consecutive_fail, 0)
@@ -850,7 +923,7 @@ class AudioSourceSlicerAndDownloaderTests(OfflineQATestCase):
 
         fake_resp = MagicMock()
         fake_resp.__enter__.return_value.read.return_value = html.encode("utf-8")
-        with patch.object(audio_source.urllib.request, "urlopen", return_value=fake_resp):
+        with patch("urllib.request.urlopen", return_value=fake_resp):
             cards = audio_source.fetch_youtube_cards("vid123")
         self.assertEqual(
             cards,
@@ -860,7 +933,7 @@ class AudioSourceSlicerAndDownloaderTests(OfflineQATestCase):
         # Malformed JSON returns [] gracefully
         bad_resp = MagicMock()
         bad_resp.__enter__.return_value.read.return_value = b"<script>var ytInitialData = {bad};</script>"
-        with patch.object(audio_source.urllib.request, "urlopen", return_value=bad_resp):
+        with patch("urllib.request.urlopen", return_value=bad_resp):
             self.assertEqual(audio_source.fetch_youtube_cards("vid_bad"), [])
 
     def test_25_slicer_probe_duration_and_cut_mocked_subprocess(self):
