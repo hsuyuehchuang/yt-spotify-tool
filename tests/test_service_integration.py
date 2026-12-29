@@ -45,3 +45,26 @@ def test_reject_unsupported_spotify_tracks():
             })
             assert res.status_code == 400
             assert "播放清單" in res.json()["detail"]
+
+
+def test_job_finishing_during_replay_delivers_queued_events():
+    import asyncio
+    from web.auth import SpotifyAuthManager
+    from web.jobs import JobManager, JobRecord
+
+    async def exercise():
+        manager = JobManager(SpotifyAuthManager())
+        job = JobRecord("demo", "https://youtu.be/example", "youtube", "cards")
+        manager._publish(job, "status", {"status": "running"})
+        stream = manager.subscribe(job)
+        assert "retry:" in await anext(stream)
+        assert "event: status" in await anext(stream)
+        manager._publish(job, "song", {"song": "sample"})
+        manager._finish_job(job, "completed")
+        frames = [frame async for frame in stream]
+        assert [frame.splitlines()[1] for frame in frames] == [
+            "event: song", "event: progress", "event: done"
+        ]
+        assert not job.subscribers
+
+    asyncio.run(exercise())

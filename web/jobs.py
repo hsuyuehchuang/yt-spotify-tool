@@ -645,34 +645,14 @@ class JobManager:
         try:
             yield "retry: 3000\n\n"
             last_sent_id = last_event_id if last_event_id is not None else 0
-            sent_done = False
-
+            # Keep the terminal flag and replay boundary consistent. The job
+            # may finish while a browser is still receiving these frames.
+            finished_at_snapshot = job.is_terminal
             for ev in list(job.events):
                 if ev.id > last_sent_id:
                     yield ev.to_sse()
                     last_sent_id = ev.id
-                    if ev.event == "done":
-                        sent_done = True
-
-            # If job already completed and client caught up past/at done event, end stream cleanly
-            if job.is_terminal:
-                if sent_done:
-                    return
-                if job.events and job.events[-1].event == "done" and last_sent_id >= job.events[-1].id:
-                    return
-                # Fallback if terminal event rolled out of ring buffer
-                fallback_done = JobEvent(
-                    id=job.next_event_id,
-                    event="done",
-                    data={
-                        "type": "done",
-                        "status": job.status,
-                        "playlist_url": job.playlist_url,
-                        "songs_count": len(job.songs),
-                        "error": job.error,
-                    },
-                )
-                yield fallback_done.to_sse()
+            if finished_at_snapshot:
                 return
 
             while True:
