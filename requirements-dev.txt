@@ -1,0 +1,12 @@
+# Development & QA dependencies (offline regression + contract + Playwright E2E)
+# Install into the project virtualenv:
+#   .venv/bin/pip install -r requirements-dev.txt
+#
+# For Playwright browser execution (post-merge or --self-test):
+#   Either use an existing local Chromium/Chrome binary via --executable-path
+#   or install Playwright's Chromium once when online:
+#     .venv/bin/playwright install chromium
+
+pytest>=8.0.0
+httpx>=0.27.0
+playwright>=1.49.0
