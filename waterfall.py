@@ -6,18 +6,20 @@ YT Music / SoundCloud 當成「搜尋信心升級」而非獨立寫入目標：
   Level 2  Spotify 沒中 -> 用 YT Music 拿較乾淨的 canonical「Artist - Title」回頭重搜 Spotify。
   Level 3  仍沒中 -> 用 SoundCloud 同樣回頭重搜 Spotify。
 若各平台確認存在、但 Spotify 始終沒有 -> 回傳 not_found 並標記 exists_on（進報告，不另開清單）。
+若 Spotify API 發生錯誤（限流、授權失效、網路異常）-> 回傳 status='spotify_error'，不誤判為 not_found。
 
 YT Music 走 ytmusicapi 免授權搜尋（唯讀，不需 OAuth）。
 SoundCloud 官方 API 已關閉，client_id 於執行期從 web player 動態抓取（會隨改版失效）。
 """
 
 import re
+import threading
 
 import requests
 
+import config
 import spotify_client
-from config import SOUNDCLOUD_ENABLED
-from utils import title_matches, artist_matches
+from utils import artist_matches, title_matches
 
 _UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -26,20 +28,37 @@ _UA = (
 
 
 class Waterfall:
-    def __init__(self, sp, enable_ytmusic=True, enable_soundcloud=SOUNDCLOUD_ENABLED):
+    def __init__(
+        self,
+        sp,
+        enable_ytmusic: bool = True,
+        enable_soundcloud: bool | None = None,
+        *,
+        search_cache: spotify_client.SpotifySearchCache | None = None,
+    ):
         self.sp = sp
         self.enable_ytmusic = enable_ytmusic
-        self.enable_soundcloud = enable_soundcloud
+        self.enable_soundcloud = (
+            config.is_soundcloud_enabled()
+            if enable_soundcloud is None
+            else bool(enable_soundcloud)
+        )
+        self._search_cache = (
+            search_cache
+            if search_cache is not None
+            else spotify_client.get_search_cache(sp)
+        )
         self._ytmusic = None
         self._sc_client_id = None
         self._sc_failed = False
+        self._result_cache: dict[tuple[str, str], dict] = {}
+        self._lock = threading.Lock()
 
     # ---------- Level 1: Spotify ----------
     def _spotify(self, song: str, artist: str) -> str | None:
-        try:
-            item = spotify_client.search_track(self.sp, song, artist)
-        except Exception:
-            return None
+        item = spotify_client.search_track(
+            self.sp, song, artist, cache=self._search_cache
+        )
         return item["uri"] if item else None
 
     # ---------- Level 2: YT Music（拿乾淨 metadata 回頭搜 Spotify）----------
@@ -89,7 +108,8 @@ class Waterfall:
             resp = requests.get(
                 "https://api-v2.soundcloud.com/search/tracks",
                 params={"q": f"{song} {artist}", "client_id": cid, "limit": 5},
-                headers={"User-Agent": _UA}, timeout=15,
+                headers={"User-Agent": _UA},
+                timeout=15,
             )
             collection = resp.json().get("collection", [])
         except Exception:
@@ -103,26 +123,62 @@ class Waterfall:
 
     # ---------- 串接 ----------
     def search(self, song: str, artist: str) -> dict:
+        key = spotify_client.SpotifySearchCache.track_key(song, artist)
+        with self._lock:
+            cached = self._result_cache.get(key)
+        if cached is not None:
+            return {
+                "song": song,
+                "artist": artist,
+                "uri": cached["uri"],
+                "status": cached["status"],
+                "exists_on": list(cached["exists_on"]),
+            }
+
         base = {"song": song, "artist": artist, "uri": None, "exists_on": []}
 
-        uri = self._spotify(song, artist)
+        try:
+            uri = self._spotify(song, artist)
+        except Exception as exc:
+            return {**base, "status": "spotify_error", "error": str(exc)}
+
         if uri:
-            return {**base, "status": "spotify", "uri": uri}
+            result = {**base, "status": "spotify", "uri": uri}
+            with self._lock:
+                self._result_cache[key] = result
+            return {**result, "exists_on": list(result["exists_on"])}
 
         if self.enable_ytmusic:
             meta = self._ytmusic_meta(song, artist)
             if meta:
                 base["exists_on"].append("ytmusic")
-                uri = self._spotify(*meta)
-                if uri:
-                    return {**base, "status": "spotify_via_ytmusic", "uri": uri}
+                if spotify_client.SpotifySearchCache.track_key(*meta) != key:
+                    try:
+                        uri = self._spotify(*meta)
+                    except Exception as exc:
+                        return {**base, "status": "spotify_error", "error": str(exc)}
+                    if uri:
+                        result = {**base, "status": "spotify_via_ytmusic", "uri": uri}
+                        with self._lock:
+                            self._result_cache[key] = result
+                        return {**result, "exists_on": list(result["exists_on"])}
 
         if self.enable_soundcloud:
             meta = self._soundcloud_meta(song, artist)
             if meta:
                 base["exists_on"].append("soundcloud")
-                uri = self._spotify(*meta)
-                if uri:
-                    return {**base, "status": "spotify_via_soundcloud", "uri": uri}
+                if spotify_client.SpotifySearchCache.track_key(*meta) != key:
+                    try:
+                        uri = self._spotify(*meta)
+                    except Exception as exc:
+                        return {**base, "status": "spotify_error", "error": str(exc)}
+                    if uri:
+                        result = {**base, "status": "spotify_via_soundcloud", "uri": uri}
+                        with self._lock:
+                            self._result_cache[key] = result
+                        return {**result, "exists_on": list(result["exists_on"])}
 
-        return {**base, "status": "not_found"}
+        result = {**base, "status": "not_found"}
+        with self._lock:
+            self._result_cache[key] = result
+        return {**result, "exists_on": list(result["exists_on"])}
