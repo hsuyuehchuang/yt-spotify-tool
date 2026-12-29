@@ -15,43 +15,45 @@ soundcloud-to-mp3.py
     python soundcloud-to-mp3.py "https://soundcloud.com/artist/sets/playlist-name"
 """
 
-import sys
 import os
-import glob
-import time
 import random
+import sys
+import time
+
 import yt_dlp
 
-from utils import make_output_dir
+import config
+import music
+from utils import make_output_dir, safe_filename
 
 DELAY_MIN = 1.5
 DELAY_MAX = 4.0
 
 
-def safe_filename(text: str) -> str:
-    return "".join(c if c not in r'\/:*?"<>|' else "_" for c in text)
-
-
 def _validate_url(url: str) -> str | None:
-    """檢查 URL 是否支援，回傳錯誤訊息（None 表示通過）"""
-    if "soundcloud.com" in url:
+    """嚴格檢查 URL 主機是否為 SoundCloud，回傳錯誤訊息（None 表示通過）。"""
+    if music.detect_platform(url) == "soundcloud":
         return None
     return "只支援 SoundCloud URL"
 
 
-def download_one(url: str, output_dir: str):
+def download_one(url: str, output_dir: str) -> bool:
     err = _validate_url(url)
     if err:
         print(f"  [跳過] {err}: {url}")
-        return
+        return False
 
     info_opts = {"quiet": True, "no_warnings": True, "ignoreerrors": True, "noplaylist": True}
-    with yt_dlp.YoutubeDL(info_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(info_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        print(f"  [失敗] 無法取得這個 URL 的資訊: {exc}")
+        return False
 
     if not info:
         print(f"  [失敗] 無法取得這個 URL 的資訊（可能已下架或為私人）: {url}")
-        return
+        return False
 
     # 父層的 artist（set / 藝術家頁面共用）
     parent_artist = info.get("uploader") or info.get("artist") or info.get("channel") or ""
@@ -95,12 +97,12 @@ def download_one(url: str, output_dir: str):
 
         print(f"[{i}/{total}] {label}")
 
-        if glob.glob(mp3_path):
-            print(f"  [已存在，跳過]")
+        if os.path.isfile(mp3_path):
+            print("  [已存在，跳過]")
             skipped.append(label)
             continue
 
-        ydl_opts["outtmpl"] = os.path.join(output_dir, fname + ".%(ext)s")
+        ydl_opts["outtmpl"] = os.path.join(output_dir, fname).replace("%", "%%") + ".%(ext)s"
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -111,24 +113,33 @@ def download_one(url: str, output_dir: str):
             print(f"  [失敗] {e}")
             failed.append(label)
 
-        time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
+        if i < total:
+            time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
 
     print(f"  → 成功: {len(success)} | 已存在: {len(skipped)} | 失敗: {len(failed)}")
     if failed:
         for f in failed:
             print(f"    - 失敗: {f}")
+    return len(failed) == 0
 
 
-def main():
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if not args and config.is_web_mode():
+        print("[錯誤] Web 模式禁止互動輸入，請提供 SoundCloud 網址。")
+        return 1
+
     output_dir = make_output_dir()
     print(f"下載資料夾: {output_dir}")
 
-    # 命令列直接給 URL → 下載完就結束
-    if len(sys.argv) >= 2:
-        for url in sys.argv[1:]:
+    # 命令列直接給 URL → 下載完就結束並以退出碼反映成敗
+    if args:
+        ok = True
+        for url in args:
             print(f"\n=== 下載: {url} ===")
-            download_one(url, output_dir)
-        os._exit(0)
+            if not download_one(url, output_dir):
+                ok = False
+        return 0 if ok else 1
 
     # 沒給參數 → 進互動模式，貼一個下載一個，Enter 空白或 Ctrl+C 結束
     print("互動模式：貼上 SoundCloud URL 後按 Enter（空白 Enter 或 Ctrl+C 結束）\n")
@@ -142,9 +153,8 @@ def main():
             print()
     except (KeyboardInterrupt, EOFError):
         print()
-
-    os._exit(0)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

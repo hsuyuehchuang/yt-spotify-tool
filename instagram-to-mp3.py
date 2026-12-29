@@ -5,10 +5,15 @@ import sys
 
 import yt_dlp
 
+import music
 from utils import make_output_dir
 
 
 def download_one(url: str, output_dir: str) -> bool:
+    if music.detect_platform(url) != "instagram":
+        print(f"[失敗] 只支援有效的 Instagram 網址: {url}")
+        return False
+
     options = {
         "format": "bestaudio/best",
         "outtmpl": os.path.join(
@@ -38,14 +43,15 @@ def download_one(url: str, output_dir: str) -> bool:
     return True
 
 
-def main() -> int:
-    if len(sys.argv) < 2:
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if not args:
         print('用法：python3 instagram-to-mp3.py "IG影片網址"')
         return 1
     output_dir = make_output_dir()
     print(f"下載資料夾: {output_dir}", flush=True)
     failed = False
-    for url in sys.argv[1:]:
+    for url in args:
         if not download_one(url, output_dir):
             failed = True
     return int(failed)

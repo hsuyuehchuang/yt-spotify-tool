@@ -11,23 +11,25 @@ spotify-to-mp3.py
     python spotify-to-mp3.py "https://open.spotify.com/playlist/xxx" ./music
 """
 
-import sys
-import os
 import glob
-import time
+import os
 import random
-import requests
-import yt_dlp
-import spotipy
-from spotipy.oauth2 import SpotifyOAuth
-from mutagen.mp3 import MP3
-from mutagen.id3 import ID3, TIT2, TPE1, TALB, APIC, ID3NoHeaderError
-from utils import word_overlap, title_matches, artist_matches, print_summary, make_output_dir
-from cover_match import match_by_cover
+import sys
+import time
+from urllib.parse import urlsplit
 
-SPOTIFY_CLIENT_ID = "9e989e6f2e034ca695d116607ec0cca6"
-SPOTIFY_CLIENT_SECRET = "35a77882d91343a7a45fb507e1bd82fc"
-SPOTIFY_REDIRECT_URI = "http://127.0.0.1:8888/callback"
+import requests
+import spotipy
+import yt_dlp
+from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TALB, TIT2, TPE1
+from mutagen.mp3 import MP3
+from spotipy.oauth2 import SpotifyOAuth
+
+import config
+import music
+import spotify_client
+from cover_match import match_by_cover
+from utils import artist_matches, make_output_dir, print_summary, safe_filename, title_matches
 
 # 時長誤差容許範圍（秒）
 DURATION_TOLERANCE_SEC = 5
@@ -36,15 +38,33 @@ DELAY_MIN = 2.0
 DELAY_MAX = 5.0
 
 
-def get_spotify_tracks(playlist_url: str) -> tuple[str, list[dict]]:
-    sp = spotipy.Spotify(auth_manager=SpotifyOAuth(
-        client_id=SPOTIFY_CLIENT_ID,
-        client_secret=SPOTIFY_CLIENT_SECRET,
-        redirect_uri=SPOTIFY_REDIRECT_URI,
-        scope="playlist-read-private playlist-read-collaborative",
-    ))
+def _extract_playlist_id(playlist_url: str) -> str:
+    if music.detect_platform(playlist_url) != "spotify":
+        raise ValueError(f"只支援有效的 Spotify 網址: {playlist_url}")
+    path = urlsplit(playlist_url.strip()).path
+    if "/playlist/" not in path:
+        raise ValueError(f"只支援 Spotify 播放清單網址: {playlist_url}")
+    playlist_id = path.split("/playlist/", 1)[1].split("/", 1)[0].strip()
+    if not playlist_id:
+        raise ValueError(f"無法從網址解析播放清單 ID: {playlist_url}")
+    return playlist_id
 
-    playlist_id = playlist_url.split("/playlist/")[-1].split("?")[0]
+
+def get_spotify_tracks(playlist_url: str, sp=None) -> tuple[str, list[dict]]:
+    playlist_id = _extract_playlist_id(playlist_url)
+    if sp is None:
+        web_mode = config.is_web_mode()
+        scope = config.SPOTIFY_SCOPE_READ_MIN if web_mode else config.SPOTIFY_SCOPE_READ
+        # 若 SpotifyOAuth 在單元測試中被 patch，傳入以保持相容；正式環境使用 NonInteractiveSpotifyOAuth 阻斷互動
+        oauth_override = None if (web_mode and SpotifyOAuth is spotipy.oauth2.SpotifyOAuth) else SpotifyOAuth
+        sp = spotify_client.get_client(
+            scope=scope,
+            cache_path=config.get_spotify_token_cache(),
+            non_interactive=web_mode,
+            oauth_cls=oauth_override,
+            spotify_cls=spotipy.Spotify,
+        )
+
     playlist_name = sp.playlist(playlist_id, fields="name")["name"]
     tracks = []
     offset = 0
@@ -71,8 +91,12 @@ def get_spotify_tracks(playlist_url: str) -> tuple[str, list[dict]]:
     return playlist_name, tracks
 
 
-def search_youtube(track_name: str, artist: str, duration_ms: int,
-                   cover_url: str | None = None) -> str | None:
+def search_youtube(
+    track_name: str,
+    artist: str,
+    duration_ms: int,
+    cover_url: str | None = None,
+) -> str | None:
     """
     搜尋策略：
     1. 優先找 YouTube Music 官方 Topic 頻道（最乾淨）
@@ -84,8 +108,13 @@ def search_youtube(track_name: str, artist: str, duration_ms: int,
     duration_sec = duration_ms / 1000
     artists = [a.strip() for a in artist.split(",")]
 
-    ydl_opts = {"quiet": True, "no_warnings": True, "extract_flat": True,
-                "socket_timeout": 15, "retries": 1}
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "socket_timeout": 15,
+        "retries": 1,
+    }
 
     def try_search(query, max_results=5):
         try:
@@ -134,8 +163,8 @@ def search_youtube(track_name: str, artist: str, duration_ms: int,
 
     # In The Sun / Low Heat otherwise returns weather/cooking videos. Quoting
     # each phrase retrieves the correct Topic upload without loosening matching.
-    quoted_title = track_name.replace('"', ' ').strip()
-    quoted_artist = artists[0].replace('"', ' ').strip()
+    quoted_title = track_name.replace('"', " ").strip()
+    quoted_artist = artists[0].replace('"', " ").strip()
     entries = try_search(f'"{quoted_title}" "{quoted_artist}"', max_results=10)
     candidates.extend(entries)
     best = pick_best(entries)
@@ -149,22 +178,35 @@ def search_youtube(track_name: str, artist: str, duration_ms: int,
     print("    [文字配對未命中，嘗試封面比對]")
     # A title-first query can surface tracks hidden by the Topic/artist query.
     candidates.extend(try_search(f"{track_name} {artists[0]}", max_results=12))
-    return match_by_cover(candidates, track_name, artists, duration_sec,
-                          cover_url, artist_matches, DURATION_TOLERANCE_SEC)
+    return match_by_cover(
+        candidates,
+        track_name,
+        artists,
+        duration_sec,
+        cover_url,
+        artist_matches,
+        DURATION_TOLERANCE_SEC,
+    )
 
 
 def download_track(video_id: str, output_path: str) -> bool:
-    url = f"https://www.youtube.com/watch?v={video_id}" if not video_id.startswith("http") else video_id
+    url = (
+        f"https://www.youtube.com/watch?v={video_id}"
+        if not video_id.startswith("http")
+        else video_id
+    )
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
         "format": "bestaudio/best",
         "outtmpl": output_path,
-        "postprocessors": [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
-            "preferredquality": "0",  # 最高品質 VBR
-        }],
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "0",  # 最高品質 VBR
+            }
+        ],
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -202,9 +244,13 @@ def write_id3_tags(mp3_path: str, track: dict):
     audio.save()
 
 
-def download_playlist(playlist_url: str, output_base: str | None = None):
-    print("=== 讀取 Spotify 播放清單 ===")
-    playlist_name, tracks = get_spotify_tracks(playlist_url)
+def download_playlist(playlist_url: str, output_base: str | None = None) -> bool:
+    print("=== 讀取 Spotify 播放清單 ===", flush=True)
+    try:
+        playlist_name, tracks = get_spotify_tracks(playlist_url)
+    except Exception as exc:
+        print(f"[失敗] 無法讀取 Spotify 播放清單: {exc}", flush=True)
+        return False
 
     output_dir = output_base or make_output_dir()
     os.makedirs(output_dir, exist_ok=True)
@@ -219,31 +265,31 @@ def download_playlist(playlist_url: str, output_base: str | None = None):
         label = f"{track['name']} - {track['artist']}"
         print(f"[{i}/{len(tracks)}] {label}")
 
-        # 安全檔名（去掉不合法字元）
-        safe_name = "".join(c if c not in r'\/:*?"<>|' else "_" for c in label)
-        # 用 safe_name 前綴在資料夾裡找看看有沒有已存在的 mp3
-        existing = glob.glob(os.path.join(output_dir, safe_name + "*.mp3"))
+        safe_name = safe_filename(label)
+        existing = glob.glob(os.path.join(output_dir, glob.escape(safe_name) + "*.mp3"))
         if existing:
             print("    [已存在，跳過]")
             skipped.append(label)
             continue
 
-        video_id = search_youtube(track["name"], track["artist"], track["duration_ms"],
-                                  cover_url=track.get("cover_url"))
+        video_id = search_youtube(
+            track["name"],
+            track["artist"],
+            track["duration_ms"],
+            cover_url=track.get("cover_url"),
+        )
         if not video_id:
             print("    [找不到 YouTube 對應歌曲]")
             failed.append(label)
             continue
 
-        # yt-dlp outtmpl 不含副檔名，post-processor 自動加 .mp3
         tmp_path = os.path.join(output_dir, safe_name)
         ok = download_track(video_id, tmp_path)
         if not ok:
             failed.append(label)
             continue
 
-        # 找 yt-dlp 實際產生的 mp3 檔（檔名可能與 safe_name 略有不同）
-        produced = glob.glob(os.path.join(output_dir, safe_name + "*.mp3"))
+        produced = glob.glob(os.path.join(output_dir, glob.escape(safe_name) + "*.mp3"))
         if not produced:
             print("    [下載完成但找不到 mp3 檔]")
             failed.append(label)
@@ -254,32 +300,35 @@ def download_playlist(playlist_url: str, output_base: str | None = None):
         print(f"    [完成] {actual_mp3}")
         success.append(label)
 
-        # 隨機延遲，避免觸發限流
-        time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
+        if i < len(tracks):
+            time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
 
     print_summary(success, skipped, failed)
+    return len(failed) == 0
 
 
-def main():
-    args = sys.argv[1:]
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
     if args:
-        # 直接給 URL（可選第二個參數指定輸出資料夾）
-        download_playlist(args[0], args[1] if len(args) > 1 else None)
-    else:
-        # 沒給參數 → 互動模式，貼一個下一個（沿用 bandcamp-to-mp3.py 體驗）
-        print("互動模式：貼上 Spotify 播放清單 URL 後 Enter（空白 Enter 或 Ctrl+C 結束）\n")
-        try:
-            while True:
-                url = input(">>> ").strip()
-                if not url:
-                    break
-                download_playlist(url)
-                print()
-        except (KeyboardInterrupt, EOFError):
-            print()
+        ok = download_playlist(args[0], args[1] if len(args) > 1 else None)
+        return 0 if ok else 1
 
-    os._exit(0)
+    if config.is_web_mode():
+        print("[錯誤] Web 模式禁止互動輸入，請提供 Spotify 播放清單網址。", flush=True)
+        return 1
+
+    print("互動模式：貼上 Spotify 播放清單 URL 後 Enter（空白 Enter 或 Ctrl+C 結束）\n")
+    try:
+        while True:
+            url = input(">>> ").strip()
+            if not url:
+                break
+            download_playlist(url)
+            print()
+    except (KeyboardInterrupt, EOFError):
+        print()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

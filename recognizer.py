@@ -1,7 +1,8 @@
-"""密集掃描辨識 + 可插拔多辨識引擎 + 容錯/pacing + 每影片 checkpoint。
+"""密集掃描辨識 + 可插拔多辨識引擎 + 容錯/pacing + 每影片原子 checkpoint。
 
 掃描（scan_track）與引擎解耦：它只吃 slice_fn / recognize_fn 兩個注入點，
-所以可以用假的 recognizer（不連網、不裝任何引擎）做單元測試。
+支援同步與非同步 slice_fn / on_window / on_found，讓 Web 模式可將阻塞切片與
+Spotify 寫入移出事件迴圈，同時維持單元測試不連網、不裝引擎即可執行。
 
 引擎（皆 async recognize(bytes) -> dict|None，連續失敗自行 raise RecognitionBlocked）：
   - ShazamRecognizer：shazamio（免授權）。
@@ -14,13 +15,14 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import random
 import time
 
-from config import SHAZAM_CACHE_DIR
-from utils import normalize
+import config
+from utils import atomic_write_json, normalize, safe_cache_key
 
 # --- 掃描參數（皆可調）。整支從頭掃到尾，不快轉；步長自適應 ---
 WINDOW = 12.0     # 每個取樣窗大小（秒）—— Shazam / ACRCloud 一段大約需要 10~15 秒
@@ -45,33 +47,53 @@ class RecognitionBlocked(Exception):
         self.reason = reason
 
 
-async def scan_track(duration, slice_fn, recognize_fn, *, step_miss=STEP_MISS,
-                     step_hit=STEP_HIT, window=WINDOW, on_window=None, on_found=None):
+async def scan_track(
+    duration,
+    slice_fn,
+    recognize_fn,
+    *,
+    step_miss=STEP_MISS,
+    step_hit=STEP_HIT,
+    window=WINDOW,
+    on_window=None,
+    on_found=None,
+    cancel_check=None,
+):
     """
     從頭到尾掃描（不快轉），步長自適應：
       沒命中 → 前進 step_miss（重疊密掃，每個時間點被多視窗涵蓋，避免漏）
       命中   → 前進 step_hit（不重疊；剛辨識過的整段不必再掃）
     命中的歌依「正規化歌名+歌手」去重（跨引擎也能去重）。
 
-    recognize_fn:(bytes) -> dict|None（async）。回 {'track_id','artist','title'} 或 None。
-                 連續失敗時自行 raise RecognitionBlocked。
-    on_window:   每個視窗回呼 (pos, track)，可用於進度條。
-    on_found:    每找到「新」一首回呼 (pos, song)，可即時印出。
-    回傳 found:  [{'song','artist','track_id'}, ...]（已去重）
+    slice_fn:     (start, dur) -> bytes 或 awaitable[bytes]。
+    recognize_fn: (bytes) -> dict|None（async）。回 {'track_id','artist','title'} 或 None。
+                  連續失敗時自行 raise RecognitionBlocked。
+    on_window:    每個視窗回呼 (pos, track)，可同步或非同步。
+    on_found:     每找到「新」一首回呼 (pos, song)，可同步或非同步。
+    cancel_check: 可選的無參回呼，回傳真值時中止掃描並回傳目前已找到的 partial 結果。
+    回傳 found:   [{'song','artist','track_id',...}, ...]（已去重）
     """
     pos = 0.0
     seen_keys = set()
     found = []
 
     while pos + window <= duration:
+        if cancel_check is not None and cancel_check():
+            break
+
         chunk = slice_fn(pos, window)
+        if inspect.isawaitable(chunk):
+            chunk = await chunk
+
         try:
             track = await recognize_fn(chunk)
         except RecognitionBlocked as e:
             raise RecognitionBlocked(partial=found, reason=e.reason)
 
         if on_window is not None:
-            on_window(pos, track)
+            res = on_window(pos, track)
+            if inspect.isawaitable(res):
+                await res
 
         if track:
             key = (normalize(track["title"]), normalize(track["artist"]))
@@ -87,7 +109,9 @@ async def scan_track(duration, slice_fn, recognize_fn, *, step_miss=STEP_MISS,
                 }
                 found.append(song)
                 if on_found is not None:
-                    on_found(pos, song)
+                    res = on_found(pos, song)
+                    if inspect.isawaitable(res):
+                        await res
             pos += step_hit    # 命中：不重疊前進
         else:
             pos += step_miss   # 沒命中：重疊密掃
@@ -103,9 +127,14 @@ class _RetryingEngine:
 
     name = "engine"
 
-    def __init__(self, attempts=RETRY_ATTEMPTS, base_delay=RETRY_BASE_DELAY,
-                 block_after=BLOCK_THRESHOLD,
-                 delay_min=REQUEST_DELAY_MIN, delay_max=REQUEST_DELAY_MAX):
+    def __init__(
+        self,
+        attempts=RETRY_ATTEMPTS,
+        base_delay=RETRY_BASE_DELAY,
+        block_after=BLOCK_THRESHOLD,
+        delay_min=REQUEST_DELAY_MIN,
+        delay_max=REQUEST_DELAY_MAX,
+    ):
         self.attempts = attempts
         self.base_delay = base_delay
         self.block_after = block_after
@@ -143,8 +172,10 @@ class _RetryingEngine:
 
         # 這個窗口重試全敗（多半是網路/限流）—— 把真實錯誤印出來，不要藏
         self._consecutive_fail += 1
-        print(f"  [警告] {self.name} 辨識失敗 ({self._consecutive_fail}/{self.block_after}): {last_err}",
-              flush=True)
+        print(
+            f"  [警告] {self.name} 辨識失敗 ({self._consecutive_fail}/{self.block_after}): {last_err}",
+            flush=True,
+        )
         if self._consecutive_fail >= self.block_after:
             raise RecognitionBlocked(reason=f"{self.name}: {last_err}")
         return None  # 當作未命中
@@ -176,7 +207,10 @@ class ShazamRecognizer(_RetryingEngine):
         try:
             return await shazam.recognize_song(tmp)
         finally:
-            os.unlink(tmp)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     @staticmethod
     def _parse(out) -> dict | None:
@@ -282,26 +316,30 @@ class EngineChain:
         return None
 
 
-# --- 每影片 checkpoint（沿用既有 .yt-music-cache 的每影片一個 JSON 模式）---
+# --- 每影片原子 checkpoint（沿用既有每影片一個 JSON 模式）---
 
-def _checkpoint_path(video_id: str) -> str:
-    return os.path.join(SHAZAM_CACHE_DIR, f"{video_id}.json")
+def _checkpoint_path(video_id: str, cache_dir: str | None = None) -> str:
+    base = cache_dir if cache_dir is not None else config.get_shazam_cache_dir()
+    return os.path.join(base, f"{safe_cache_key(video_id)}.json")
 
 
-def load_checkpoint(video_id: str) -> list[dict] | None:
-    path = _checkpoint_path(video_id)
+def load_checkpoint(video_id: str, *, cache_dir: str | None = None) -> list[dict] | None:
+    try:
+        path = _checkpoint_path(video_id, cache_dir=cache_dir)
+    except ValueError:
+        return None
     if not os.path.exists(path):
         return None
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        return data if isinstance(data, list) else None
     except Exception:
         return None
 
 
-def save_checkpoint(video_id: str, songs: list[dict]) -> None:
+def save_checkpoint(video_id: str, songs: list[dict], *, cache_dir: str | None = None) -> None:
     if not songs:
         return  # 不存空結果，避免被封/失敗時把空清單當成「這支沒歌」誤快取
-    os.makedirs(SHAZAM_CACHE_DIR, exist_ok=True)
-    with open(_checkpoint_path(video_id), "w", encoding="utf-8") as f:
-        json.dump(songs, f, ensure_ascii=False, indent=2)
+    path = _checkpoint_path(video_id, cache_dir=cache_dir)
+    atomic_write_json(path, songs)

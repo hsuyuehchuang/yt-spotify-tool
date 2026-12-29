@@ -176,6 +176,7 @@ class SearchTests(unittest.TestCase):
 
 
 class SpotifyArtworkTests(unittest.TestCase):
+    @patch.dict("os.environ", {"SPOTIFY_CLIENT_ID": "dummy-id", "SPOTIFY_CLIENT_SECRET": "dummy-secret"}, clear=False)
     @patch.object(spotify, "SpotifyOAuth")
     @patch.object(spotify.spotipy, "Spotify")
     def test_each_song_uses_its_album_image_not_playlist_image(self, client, oauth):

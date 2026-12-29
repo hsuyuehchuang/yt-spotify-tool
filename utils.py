@@ -1,8 +1,12 @@
 import datetime
+import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
 _QUALIFIERS = r'feat|ft|with|prod|remix|edit|mix|version|ver|instrumental|radio'
+_STOPWORDS = {"the", "a", "an", "and", "or", "of", "in", "on", "at", "to", "is", "it"}
 
 
 def make_output_dir() -> str:
@@ -10,7 +14,42 @@ def make_output_dir() -> str:
     path = Path.home() / "Music" / datetime.date.today().isoformat()
     path.mkdir(parents=True, exist_ok=True)
     return str(path)
-_STOPWORDS = {"the", "a", "an", "and", "or", "of", "in", "on", "at", "to", "is", "it"}
+
+
+def safe_filename(text: str) -> str:
+    """將檔名不合法字元替換為底線。"""
+    return "".join(c if c not in r'\/:*?"<>|' else "_" for c in text)
+
+
+def safe_cache_key(key: str) -> str:
+    """將快取鍵（例如 video_id）轉為安全的單一檔名，防止路徑穿越。"""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", (key or "").strip())
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError(f"無效的快取鍵: {key!r}")
+    return cleaned
+
+
+def atomic_write_json(path: str | Path, data) -> None:
+    """以同目錄暫存檔 + fsync + os.replace 原子寫入 JSON，失敗不毀損既有檔案。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, str(target))
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def normalize(text: str) -> str:

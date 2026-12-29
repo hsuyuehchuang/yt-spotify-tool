@@ -12,17 +12,24 @@ yt-to-mp3.py
     python yt-to-mp3.py download <yt_playlist_or_video_url>
 """
 
-import sys
-import os
-import re
 import glob
-import time
+import os
 import random
-import urllib.request
-import urllib.parse
-import json
+import sys
+import time
+
 import yt_dlp
-from utils import title_matches, artist_matches, print_summary, make_output_dir
+
+import config
+import music
+import youtube_cards
+from utils import (
+    artist_matches,
+    make_output_dir,
+    print_summary,
+    safe_filename,
+    title_matches,
+)
 
 DELAY_MIN = 1.5
 DELAY_MAX = 4.0
@@ -64,87 +71,19 @@ def download_as_mp3(video_url: str, output_path: str) -> bool:
         return False
 
 
-def safe_filename(text: str) -> str:
-    return "".join(c if c not in r'\/:*?"<>|' else "_" for c in text)
-
-
 # ──────────────────────────────────────────────
 # Mode 1：Scrape
 # ──────────────────────────────────────────────
 
 def _extract_music_from_video(video_id: str) -> list[dict]:
-    """
-    從 YouTube 頁面 ytInitialData 抓音樂區塊。
-    每首歌回傳 {'song', 'artist', 'album', 'yt_video_id'}
-    yt_video_id 是 YouTube 直接提供的連結（可能為 None）
-    """
-    url = f"https://www.youtube.com/watch?v={video_id}"
-    req = urllib.request.Request(url, headers={
-        "User-Agent": (
-            "Mozilla/5.0 (X11; Linux x86_64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    })
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        html = resp.read().decode("utf-8", errors="replace")
-
-    m = re.search(r"var ytInitialData\s*=\s*(\{.+?\});\s*</script>", html, re.DOTALL)
-    if not m:
-        return []
-
-    try:
-        data = json.loads(m.group(1))
-    except json.JSONDecodeError:
-        return []
-
-    songs = []
-
-    def walk(node):
-        if isinstance(node, dict):
-            if "videoAttributeViewModel" in node:
-                vm = node["videoAttributeViewModel"]
-                title = vm.get("title", "").strip()
-                artist = vm.get("subtitle", "").strip()
-                album = (vm.get("secondarySubtitle") or {}).get("content", "").strip() or None
-
-                # 抓 YouTube 直接提供的歌曲連結
-                yt_video_id = None
-                try:
-                    yt_video_id = (
-                        node.get("onTap", {})
-                        .get("innertubeCommand", {})
-                        .get("watchEndpoint", {})
-                        .get("videoId")
-                    )
-                except Exception:
-                    pass
-
-                if title:
-                    songs.append({
-                        "song": title,
-                        "artist": artist or "Unknown",
-                        "album": album,
-                        "yt_video_id": yt_video_id,
-                    })
-            else:
-                for v in node.values():
-                    walk(v)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(data)
-    return songs
+    """從 YouTube 頁面 ytInitialData 抓音樂區塊（委派給 youtube_cards.py）。"""
+    return youtube_cards.fetch_youtube_cards(
+        video_id, include_video_id=True, raise_on_error=True
+    )
 
 
 def _normalize_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url)
-    params = urllib.parse.parse_qs(parsed.query)
-    if "list" in params and "v" in params:
-        return f"https://www.youtube.com/playlist?list={params['list'][0]}"
-    return url
+    return youtube_cards.normalize_youtube_url(url)
 
 
 def _search_youtube_fallback(song: str, artist: str, duration_ms: int | None) -> str | None:
@@ -170,19 +109,31 @@ def _search_youtube_fallback(song: str, artist: str, duration_ms: int | None) ->
     for query in [f"{artist} {song} Topic", f"{artist} {song}"]:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             result = ydl.extract_info(f"ytsearch8:{query}", download=False)
-        for entry in result.get("entries", []):
+        for entry in (result or {}).get("entries") or []:
             if entry and matches(entry):
                 return entry.get("url") or entry.get("id")
 
     return None
 
 
-def mode_scrape(yt_url: str):
+def mode_scrape(yt_url: str) -> bool:
+    if music.detect_platform(yt_url) != "youtube":
+        print(f"[失敗] 只支援有效的 YouTube 網址: {yt_url}")
+        return False
+
     yt_url = _normalize_url(yt_url)
 
     ydl_opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "ignoreerrors": True}
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(yt_url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(yt_url, download=False)
+    except Exception as exc:
+        print(f"[失敗] 無法解析 YouTube 網址: {exc}")
+        return False
+
+    if not info:
+        print(f"[失敗] 無法取得影片或播放清單資訊: {yt_url}")
+        return False
 
     playlist_title = info.get("title") or info.get("id") or "scrape"
     videos = info.get("entries") or [info]
@@ -192,9 +143,10 @@ def mode_scrape(yt_url: str):
     print(f"播放清單: {playlist_title}")
     print(f"下載資料夾: {output_dir}\n")
 
-    direct = []    # 100% 直接連結
-    similar = []   # 名稱搜尋找到
-    not_found = [] # 完全找不到
+    direct = []     # 100% 直接連結
+    similar = []    # 名稱搜尋找到
+    not_found = []  # 完全找不到或下載失敗
+    had_error = False
 
     for i, video in enumerate(videos, 1):
         if not video:
@@ -207,6 +159,7 @@ def mode_scrape(yt_url: str):
             songs = _extract_music_from_video(vid_id)
         except Exception as e:
             print(f"  [警告] 爬取失敗: {e}")
+            had_error = True
             songs = []
 
         for s in songs:
@@ -214,14 +167,13 @@ def mode_scrape(yt_url: str):
             fname = safe_filename(label)
             mp3_path = os.path.join(output_dir, fname + ".mp3")
 
-            if glob.glob(mp3_path):
+            if glob.glob(glob.escape(mp3_path)):
                 print(f"  [已存在] {label}")
                 continue
 
             tmp = os.path.join(output_dir, fname)
 
-            if s["yt_video_id"]:
-                # 有直接連結 → 直接下載
+            if s.get("yt_video_id"):
                 url = f"https://www.youtube.com/watch?v={s['yt_video_id']}"
                 ok = download_as_mp3(url, tmp)
                 if ok:
@@ -230,10 +182,13 @@ def mode_scrape(yt_url: str):
                 else:
                     not_found.append(label)
             else:
-                # 沒有直接連結 → 名稱搜尋
                 vid_url = _search_youtube_fallback(s["song"], s["artist"], None)
                 if vid_url:
-                    vid_url_full = f"https://www.youtube.com/watch?v={vid_url}" if not vid_url.startswith("http") else vid_url
+                    vid_url_full = (
+                        f"https://www.youtube.com/watch?v={vid_url}"
+                        if not vid_url.startswith("http")
+                        else vid_url
+                    )
                     ok = download_as_mp3(vid_url_full, tmp)
                     if ok:
                         print(f"  [相似] {label}")
@@ -244,7 +199,8 @@ def mode_scrape(yt_url: str):
                     print(f"  [找不到] {label}")
                     not_found.append(label)
 
-        time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
+        if i < total:
+            time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
 
     print(f"\n{'=' * 50}")
     print(f"直接下載: {len(direct)} 首")
@@ -253,18 +209,31 @@ def mode_scrape(yt_url: str):
         print(f"找不到:   {len(not_found)} 首")
         for n in not_found:
             print(f"  - {n}")
+    return not had_error and len(not_found) == 0
 
 
 # ──────────────────────────────────────────────
 # Mode 2：Direct Download
 # ──────────────────────────────────────────────
 
-def mode_download(yt_url: str):
+def mode_download(yt_url: str) -> bool:
+    if music.detect_platform(yt_url) != "youtube":
+        print(f"[失敗] 只支援有效的 YouTube 網址: {yt_url}")
+        return False
+
     yt_url = _normalize_url(yt_url)
 
     ydl_info_opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "ignoreerrors": True}
-    with yt_dlp.YoutubeDL(ydl_info_opts) as ydl:
-        info = ydl.extract_info(yt_url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(ydl_info_opts) as ydl:
+            info = ydl.extract_info(yt_url, download=False)
+    except Exception as exc:
+        print(f"[失敗] 無法解析 YouTube 網址: {exc}")
+        return False
+
+    if not info:
+        print(f"[失敗] 無法取得影片或播放清單資訊: {yt_url}")
+        return False
 
     output_dir = make_output_dir()
     print(f"下載資料夾: {output_dir}\n")
@@ -304,13 +273,13 @@ def mode_download(yt_url: str):
 
         print(f"[{i}/{total}] {vid_title}")
 
-        if glob.glob(mp3_path):
-            print(f"  [已存在，跳過]")
+        if os.path.isfile(mp3_path):
+            print("  [已存在，跳過]")
             skipped.append(vid_title)
             continue
 
         vid_url = f"https://www.youtube.com/watch?v={vid_id}" if not vid_id.startswith("http") else vid_id
-        ydl_opts["outtmpl"] = os.path.join(output_dir, fname + ".%(ext)s")
+        ydl_opts["outtmpl"] = os.path.join(output_dir, fname).replace("%", "%%") + ".%(ext)s"
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -321,9 +290,11 @@ def mode_download(yt_url: str):
             print(f"  [失敗] {e}")
             failed.append(vid_title)
 
-        time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
+        if i < total:
+            time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
 
     print_summary(success, skipped, failed)
+    return len(failed) == 0
 
 
 # ──────────────────────────────────────────────
@@ -338,13 +309,11 @@ def print_usage():
 
 
 def run_mode(mode: str, url: str) -> bool:
-    """執行單一 URL，回傳 mode 是否有效。"""
+    """執行單一 URL，回傳是否執行成功。"""
     if mode == "scrape":
-        mode_scrape(url)
-        return True
+        return mode_scrape(url)
     if mode == "download":
-        mode_download(url)
-        return True
+        return mode_download(url)
     print(f"未知模式: {mode}")
     return False
 
@@ -376,18 +345,30 @@ def interactive_loop(mode: str):
         print()
 
 
-if __name__ == "__main__":
-    args = sys.argv[1:]
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
     if len(args) >= 2:
-        if not run_mode(args[0].lower(), args[1]):
+        mode = args[0].lower()
+        if mode not in ("scrape", "download"):
+            print(f"未知模式: {mode}")
             print_usage()
-            sys.exit(1)
-    elif len(args) == 1 and args[0].lower() in ("scrape", "download"):
-        interactive_loop(args[0].lower())   # 給了模式沒給網址 → 該模式進互動
-    else:
-        mode = ask_mode()
-        if mode:
-            interactive_loop(mode)
+            return 1
+        ok = run_mode(mode, args[1])
+        return 0 if ok else 1
 
-    # yt-dlp 內部 thread pool 不會自動清除，強制退出避免掛住
-    os._exit(0)
+    if config.is_web_mode():
+        print("[錯誤] Web 模式禁止互動輸入，請提供模式（scrape/download）與 YouTube 網址。")
+        return 1
+
+    if len(args) == 1 and args[0].lower() in ("scrape", "download"):
+        interactive_loop(args[0].lower())
+        return 0
+
+    mode = ask_mode()
+    if mode:
+        interactive_loop(mode)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
