@@ -332,4 +332,3 @@ def test_default_exported_app_respects_env_cache_and_security(tmp_path: Path):
 
         evil = client.get("/api/auth/status", headers={"Host": "evil.example"})
         assert evil.status_code == 403
-

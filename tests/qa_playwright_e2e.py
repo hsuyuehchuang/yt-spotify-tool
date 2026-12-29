@@ -329,6 +329,8 @@ def _run_viewport_acceptance(browser, base_url: str, viewport_name: str, vp_cfg:
         )
         action_cards = page.locator("#actionGrid .action-card")
         assert action_cards.count() == 4, f"[{viewport_name}] Expected 4 YouTube actions, got {action_cards.count()}"
+        url_input.fill(SPOTIFY_URL)
+        assert page.locator("#actionSection").is_hidden(), "URL edit retained old actions"
 
         _resolve_url_via_ui(page, SPOTIFY_URL)
         page.wait_for_function(
