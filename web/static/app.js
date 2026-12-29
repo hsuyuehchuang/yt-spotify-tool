@@ -301,7 +301,9 @@
     el.actionSection.classList.remove("hidden");
   }
 
+  let resolution = 0;
   async function resolveCurrentUrl() {
+    const request = ++resolution;
     const rawUrl = el.urlInput.value.trim();
     if (!rawUrl) {
       state.resolved = { url: "", platform: null, actions: [] };
@@ -316,6 +318,7 @@
         method: "POST",
         body: JSON.stringify({ url: rawUrl }),
       });
+      if (request !== resolution) return;
       state.resolved = {
         url: data.url || rawUrl,
         platform: data.platform,
@@ -329,11 +332,12 @@
       }
       renderPlatformAndActions();
     } catch (err) {
+      if (request !== resolution) return;
       state.resolved = { url: "", platform: null, actions: [] };
       renderPlatformAndActions();
       setResolveHint(err.message || "網址驗證失敗", true);
     } finally {
-      el.resolveBtn.disabled = false;
+      if (request === resolution) el.resolveBtn.disabled = false;
     }
   }
 
@@ -423,6 +427,16 @@
       el.songsBody.appendChild(createSongRow(song, idx));
     });
     el.songsCountBadge.textContent = `${state.songs.length} 首`;
+    const counts = new Map();
+    for (const song of state.songs) {
+      const label = song.status === "already_exists" || song.status === "already_in_playlist"
+        ? "已存在" : song.status === "spotify_error" ? "寫入失敗"
+        : song.status === "not_found" ? "未匹配"
+        : song.status?.startsWith("spotify") ? "已加入" : "僅辨識";
+      counts.set(label, (counts.get(label) || 0) + 1);
+    }
+    document.getElementById("songSummary").textContent =
+      Array.from(counts, ([label, count]) => label + " " + count).join("　");
     el.songsEmpty.classList.toggle("hidden", state.songs.length > 0);
   }
 
@@ -730,12 +744,22 @@
       resolveCurrentUrl();
     });
 
+    el.urlInput.addEventListener("input", () => {
+      ++resolution;
+      el.resolveBtn.disabled = false;
+      state.resolved = { url: "", platform: null, actions: [] };
+      state.selectedAction = null;
+      renderPlatformAndActions();
+      setResolveHint("貼上網址會自動解析，手動修改後請按「解析網址」。");
+    });
+
     el.urlInput.addEventListener("paste", () => {
       setTimeout(() => resolveCurrentUrl(), 40);
     });
 
     el.clearUrlBtn.addEventListener("click", () => {
       el.urlInput.value = "";
+      el.urlInput.dispatchEvent(new Event("input"));
       state.resolved = { url: "", platform: null, actions: [] };
       renderPlatformAndActions();
       setResolveHint("支援 YouTube、Spotify、Bandcamp、SoundCloud、Instagram。貼上網址後會自動判斷可用動作。");

@@ -789,3 +789,21 @@ body {
     font-size: 18px;
   }
 }
+
+.main-grid { grid-template-columns: minmax(0, 1fr); }
+.card, .url-row > * { min-width: 0; }
+.tips { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.6rem; margin: 12px 4px; }
+.tips div { color: #acbeb5; font-size: .9rem; line-height: 1.8; border-top: 1px solid #2a4236; padding-top: 14px; }
+.tips strong { display: block; color: #7fe9a7; font-size: 1rem; margin-bottom: 6px; }
+.app-shell:has(.action-section:not(.hidden), .card-history:not(.hidden)) .tips { display: none; }
+#songSummary:empty { display: none; }
+@media (min-width: 800px) {
+  .app-shell { padding-top: 5vh; gap: 26px; }
+  .card-composer { padding: 32px; }
+  #composerHeading { font-size: 1.5rem; }
+  .url-row .input { min-height: 54px; }
+}
+@media (max-width: 700px) {
+  .tips { grid-template-columns: 1fr; gap: 14px; }
+  .url-input { font-size: 16px; }
+}

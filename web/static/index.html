@@ -13,7 +13,7 @@
           <div class="brand-mark" aria-hidden="true">♪</div>
           <div>
             <h1 class="brand-title">YT Music Tools</h1>
-            <p class="brand-sub">本機音樂下載・YouTube 卡片・Shazam 聲紋辨識</p>
+            <p class="brand-sub">本機音樂工作台</p>
           </div>
         </div>
         <div class="auth-panel" id="authPanel">
@@ -31,7 +31,7 @@
       <main class="main-grid">
         <section class="card card-composer" aria-labelledby="composerHeading">
           <div class="card-head">
-            <h2 id="composerHeading">貼上網址並選擇動作</h2>
+            <h2 id="composerHeading">從一個網址開始</h2>
             <span class="platform-pill hidden" id="platformBadge"></span>
           </div>
 
@@ -44,10 +44,10 @@
               inputmode="url"
               autocomplete="off"
               spellcheck="false"
-              placeholder="貼上 YouTube / Spotify / Bandcamp / SoundCloud / Instagram 網址…"
+              placeholder="貼上音樂或影片網址…"
               required
             />
-            <button class="btn btn-secondary" id="resolveBtn" type="submit">解析網址</button>
+            <button class="btn btn-primary" id="resolveBtn" type="submit">解析網址</button>
             <button class="btn btn-ghost" id="clearUrlBtn" type="button" title="清除網址">清除</button>
           </form>
 
@@ -176,6 +176,7 @@
           </div>
 
           <div class="table-wrap">
+            <p id="songSummary" class="helper-text"></p>
             <table class="songs-table">
               <thead>
                 <tr>
@@ -219,8 +220,13 @@
         </section>
       </main>
 
+      <aside class="tips" aria-label="使用說明">
+        <div><strong>01　下載 MP3</strong>檔案依日期存入這台電腦的 Music 資料夾。</div>
+        <div><strong>02　找出歌名</strong>YouTube 影片可先讀取音樂卡片。長篇混音則適合用 Shazam 逐段辨識。</div>
+        <div><strong>03　保存歌單</strong>匯出 TXT 或 CSV 不需登入。若要寫入 Spotify，請先在 .env 設定憑證並登入。</div>
+      </aside>
       <footer class="footer">
-        <span>僅限本機 127.0.0.1:8888 連線・Token 僅存於本機伺服器端・日誌已自動脫敏</span>
+        <span>僅限本機使用　·　請只處理你有權使用的內容</span>
       </footer>
     </div>
 
