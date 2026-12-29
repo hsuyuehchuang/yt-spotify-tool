@@ -575,6 +575,7 @@
       updateSseBadge("已完成同步", "status-muted");
       try {
         const latest = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "GET" });
+        if (jobId !== state.activeJobId) return;
         applyJobSnapshot(latest);
       } catch {}
       refreshHistory();
@@ -597,6 +598,7 @@
         if (state.activeJobId !== jobId) return;
         try {
           const latest = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "GET" });
+          if (jobId !== state.activeJobId) return;
           applyJobSnapshot(latest);
           if (!TERMINAL_STATUSES.has(latest.status)) {
             connectEventStream(jobId, state.lastEventId);
@@ -620,6 +622,7 @@
 
     try {
       const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, { method: "GET" });
+      if (jobId !== state.activeJobId) return;
       applyJobSnapshot(job);
       if (TERMINAL_STATUSES.has(job.status)) {
         updateSseBadge("已結束", "status-muted");

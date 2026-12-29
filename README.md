@@ -10,7 +10,7 @@
 
 將 Spotify 憑證填入本機 `.env`，變更後重啟服務。舊版曾將憑證放入版本庫，請先在 Spotify 開發者後台輪替 Secret。網頁登入使用獨立的 `.web-token`，CLI 仍使用原本的 `.cache`。如需更改網頁快取位置，啟動時設定 `SPOTIFY_TOKEN_CACHE`。CLI 需要首次登入時請先停掉佔用 8888 埠的網頁服務。
 
-開發測試請先執行 `.venv/bin/python -m pip install -r requirements-dev.txt`，再跑 `make test`。測試會複製程式至暫存目錄，隔離 HOME、金鑰與快取。
+開發測試請先執行 `.venv/bin/python -m pip install -r requirements-dev.txt`，再跑 `.venv/bin/python run_tests.py` 或 `make test`。測試會複製程式至暫存目錄，隔離 HOME、金鑰與快取。已安裝 Chrome 的電腦可另跑 `.venv/bin/python run_tests.py --browser` 驗證桌機、平板和手機版。
 
 ## 快速查閱
 

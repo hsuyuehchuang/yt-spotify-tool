@@ -35,3 +35,13 @@ def test_job_flow(tmp_path, monkeypatch, action):
         assert "event: song" in events and "event: progress" in events
         for fmt in ("csv", "txt"):
             assert "測試" in client.get(path + "/tracklist?format=" + fmt).text
+
+
+def test_reject_unsupported_spotify_tracks():
+    with TestClient(create_app(), base_url="http://127.0.0.1:8888") as client:
+        for path in ("/api/resolve", "/api/jobs"):
+            res = client.post(path, json={
+                "url": "https://open.spotify.com/track/example", "action": "download",
+            })
+            assert res.status_code == 400
+            assert "播放清單" in res.json()["detail"]

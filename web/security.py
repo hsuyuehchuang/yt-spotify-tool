@@ -128,6 +128,8 @@ def resolve_platform_and_actions(raw_url: str) -> tuple[str, str | None, list[st
     if suffixes and not _host_matches_suffixes(hostname, suffixes):
         return url, None, []
 
+    if platform == "spotify" and not re.search(r"/playlist/[A-Za-z0-9]+/?$", urlsplit(url).path):
+        raise ValidationError("請貼上 Spotify 播放清單網址，目前不支援單曲或專輯網址。")
     return url, platform, list(PLATFORM_ACTIONS[platform])
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -178,7 +179,7 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
     @application.get("/api/auth/status")
     async def auth_status() -> dict[str, Any]:
         return {
-            "authenticated": auth_manager.is_authenticated(),
+            "authenticated": await asyncio.to_thread(auth_manager.is_authenticated),
             "configured": auth_manager.is_configured(),
             "acrcloud_configured": auth_manager.is_acrcloud_configured(),
         }
@@ -215,7 +216,8 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
     ) -> Response:
         bind_token = request.cookies.get(OAUTH_BIND_COOKIE)
         try:
-            auth_manager.complete_callback(
+            await asyncio.to_thread(
+                auth_manager.complete_callback,
                 code=code,
                 state=state,
                 error=error,
@@ -266,7 +268,7 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
         use_spotify = False
         if action in SERVICE_ACTIONS:
             if body.spotify is True:
-                sp_client = auth_manager.get_spotify_client()
+                sp_client = await asyncio.to_thread(auth_manager.get_spotify_client)
                 if sp_client is None:
                     raise HTTPException(
                         status_code=401,
@@ -278,7 +280,7 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
                 use_spotify = False
             else:
                 # Default: attach authorized client if available; otherwise recognize-only (never CLI login)
-                sp_client = auth_manager.get_spotify_client()
+                sp_client = await asyncio.to_thread(auth_manager.get_spotify_client)
                 use_spotify = sp_client is not None
 
         job = await job_manager.create_job(
