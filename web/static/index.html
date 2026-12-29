@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>YT Music Tools — 本機音樂下載與聲紋辨識</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">♪</div>
+          <div>
+            <h1 class="brand-title">YT Music Tools</h1>
+            <p class="brand-sub">本機音樂下載・YouTube 卡片・Shazam 聲紋辨識</p>
+          </div>
+        </div>
+        <div class="auth-panel" id="authPanel">
+          <span class="status-pill status-muted" id="authBadge">
+            <span class="dot" aria-hidden="true"></span>
+            <span id="authBadgeText">檢查 Spotify 狀態中…</span>
+          </span>
+          <a class="btn btn-spotify hidden" id="loginBtn" href="/login">登入 Spotify</a>
+          <button class="btn btn-ghost hidden" id="logoutBtn" type="button">登出</button>
+        </div>
+      </header>
+
+      <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+      <main class="main-grid">
+        <section class="card card-composer" aria-labelledby="composerHeading">
+          <div class="card-head">
+            <h2 id="composerHeading">貼上網址並選擇動作</h2>
+            <span class="platform-pill hidden" id="platformBadge"></span>
+          </div>
+
+          <form id="resolveForm" class="url-row" novalidate>
+            <label class="sr-only" for="urlInput">音樂或影片網址</label>
+            <input
+              id="urlInput"
+              class="input url-input"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="貼上 YouTube / Spotify / Bandcamp / SoundCloud / Instagram 網址…"
+              required
+            />
+            <button class="btn btn-secondary" id="resolveBtn" type="submit">解析網址</button>
+            <button class="btn btn-ghost" id="clearUrlBtn" type="button" title="清除網址">清除</button>
+          </form>
+
+          <p class="helper-text" id="resolveHint">
+            支援 YouTube、Spotify、Bandcamp、SoundCloud、Instagram。貼上網址後會自動判斷可用動作。
+          </p>
+
+          <div id="actionSection" class="action-section hidden">
+            <div class="section-label">選擇執行動作</div>
+            <div class="action-grid" id="actionGrid" role="radiogroup" aria-label="可用動作"></div>
+
+            <div id="serviceOptions" class="options-box hidden">
+              <div class="option-row">
+                <label class="field-label" for="playlistNameInput">
+                  Spotify 播放清單名稱 <span class="muted">（選填，留空使用影片標題）</span>
+                </label>
+                <input
+                  id="playlistNameInput"
+                  class="input"
+                  type="text"
+                  maxlength="200"
+                  placeholder="例如：Weekend House Mix 2026"
+                />
+              </div>
+
+              <div class="toggle-grid">
+                <label class="toggle-card" for="optSpotify">
+                  <input id="optSpotify" type="checkbox" />
+                  <span class="toggle-content">
+                    <span class="toggle-title">寫入 Spotify 播放清單</span>
+                    <span class="toggle-desc" id="optSpotifyDesc">自動比對曲目並加入播放清單</span>
+                  </span>
+                </label>
+
+                <label class="toggle-card shazam-only hidden" for="optFine">
+                  <input id="optFine" type="checkbox" />
+                  <span class="toggle-content">
+                    <span class="toggle-title">精細掃描（6 秒視窗）</span>
+                    <span class="toggle-desc">適合快節奏 DJ Mix，辨識較密但耗時較長</span>
+                  </span>
+                </label>
+
+                <label class="toggle-card shazam-only hidden" for="optRefresh">
+                  <input id="optRefresh" type="checkbox" />
+                  <span class="toggle-content">
+                    <span class="toggle-title">忽略快取重掃</span>
+                    <span class="toggle-desc">跳過既有 checkpoint，重新辨識音軌</span>
+                  </span>
+                </label>
+
+                <label class="toggle-card shazam-only hidden" for="optAcrcloud">
+                  <input id="optAcrcloud" type="checkbox" />
+                  <span class="toggle-content">
+                    <span class="toggle-title">啟用 ACRCloud 第二引擎</span>
+                    <span class="toggle-desc" id="optAcrcloudDesc">Shazam 未命中時改由 ACRCloud 補辨識</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div class="submit-row">
+              <button class="btn btn-primary btn-lg" id="startJobBtn" type="button">開始執行</button>
+              <span class="muted small" id="startHint"></span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card card-progress hidden" id="jobSection" aria-labelledby="progressHeading">
+          <div class="card-head wrap">
+            <div class="job-title-group">
+              <h2 id="progressHeading">目前工作進度</h2>
+              <span class="status-pill" id="jobStatusBadge">排隊中</span>
+              <span class="sse-pill" id="sseStatusBadge">即時連線中</span>
+            </div>
+            <div class="job-actions">
+              <button class="btn btn-danger btn-sm hidden" id="cancelJobBtn" type="button">取消工作</button>
+            </div>
+          </div>
+
+          <p class="job-meta" id="jobMeta"></p>
+
+          <div class="progress-wrap" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressBarWrap">
+            <div class="progress-track">
+              <div class="progress-fill" id="progressFill"></div>
+            </div>
+          </div>
+
+          <div class="metrics-grid">
+            <div class="metric-tile">
+              <span class="metric-label">完成進度</span>
+              <strong class="metric-value" id="metricPct">0%</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">已命中 / 項目</span>
+              <strong class="metric-value" id="metricHits">0</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">預估剩餘時間</span>
+              <strong class="metric-value" id="metricEta">--:--</strong>
+            </div>
+          </div>
+
+          <div class="alert alert-error hidden" id="jobErrorBox" role="alert"></div>
+
+          <div class="playlist-banner hidden" id="playlistBanner">
+            <div>
+              <div class="playlist-banner-title">Spotify 播放清單已更新</div>
+              <div class="muted small">已驗證為安全的 Spotify 官方連結</div>
+            </div>
+            <a class="btn btn-spotify" id="playlistLink" href="#" target="_blank" rel="noopener noreferrer">
+              開啟 Spotify 清單 ↗
+            </a>
+          </div>
+        </section>
+
+        <section class="card card-songs hidden" id="songsSection" aria-labelledby="songsHeading">
+          <div class="card-head wrap">
+            <div class="job-title-group">
+              <h2 id="songsHeading">命中歌單</h2>
+              <span class="count-pill" id="songsCountBadge">0 首</span>
+            </div>
+            <div class="export-group">
+              <a class="btn btn-secondary btn-sm" id="exportTxtBtn" href="#" download>匯出 TXT</a>
+              <a class="btn btn-secondary btn-sm" id="exportCsvBtn" href="#" download>匯出 CSV</a>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="songs-table">
+              <thead>
+                <tr>
+                  <th class="col-num">#</th>
+                  <th class="col-pos">時間</th>
+                  <th>歌名</th>
+                  <th>歌手</th>
+                  <th>狀態</th>
+                  <th class="col-link">連結</th>
+                </tr>
+              </thead>
+              <tbody id="songsBody"></tbody>
+            </table>
+            <p class="empty-state" id="songsEmpty">尚未有命中歌曲。</p>
+          </div>
+        </section>
+
+        <section class="card card-logs hidden" id="logsSection" aria-labelledby="logsHeading">
+          <div class="card-head wrap">
+            <div class="job-title-group">
+              <h2 id="logsHeading">即時日誌</h2>
+              <span class="count-pill" id="logsCountBadge">0 行</span>
+            </div>
+            <div class="log-controls">
+              <label class="inline-check" for="autoScrollCheck">
+                <input id="autoScrollCheck" type="checkbox" checked />
+                <span>自動捲動</span>
+              </label>
+              <button class="btn btn-ghost btn-sm" id="toggleLogsBtn" type="button">收合</button>
+            </div>
+          </div>
+          <div class="log-console" id="logConsole" role="log" aria-live="off"></div>
+        </section>
+
+        <section class="card card-history hidden" id="historySection" aria-labelledby="historyHeading">
+          <div class="card-head">
+            <h2 id="historyHeading">近期工作</h2>
+            <button class="btn btn-ghost btn-sm" id="refreshHistoryBtn" type="button">重新整理</button>
+          </div>
+          <ul class="history-list" id="historyList"></ul>
+        </section>
+      </main>
+
+      <footer class="footer">
+        <span>僅限本機 127.0.0.1:8888 連線・Token 僅存於本機伺服器端・日誌已自動脫敏</span>
+      </footer>
+    </div>
+
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>
