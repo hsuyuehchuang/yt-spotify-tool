@@ -47,6 +47,7 @@
     spotify_via_ytmusic: { label: "已加入 (YT Music)", cls: "status-ok" },
     spotify_via_soundcloud: { label: "已加入 (SoundCloud)", cls: "status-ok" },
     already_in_playlist: { label: "已在清單", cls: "status-ok" },
+    already_exists: { label: "已在清單", cls: "status-ok" },
     recognized: { label: "僅辨識", cls: "status-running" },
     not_found: { label: "Spotify 無此曲", cls: "status-warn" },
     spotify_error: { label: "寫入失敗", cls: "status-err" },

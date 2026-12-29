@@ -27,7 +27,7 @@ shazam:
 	$(PY) shazam_pipeline.py
 
 web:
-	SPOTIFY_TOKEN_CACHE="$${SPOTIFY_TOKEN_CACHE:-$(CURDIR)/.web-token}" $(PY) -m uvicorn web.app:app --host 127.0.0.1 --port 8888 --no-access-log
+	./start.sh
 
 test:
 	$(PY) run_tests.py

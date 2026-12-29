@@ -41,6 +41,7 @@ _STATUS_LABELS: dict[str, str] = {
     "recognized": "僅辨識",
     "spotify_error": "Spotify 寫入失敗",
     "already_in_playlist": "已在清單中",
+    "already_exists": "已在清單中",
 }
 
 ServiceRunner = Callable[..., Awaitable[dict[str, Any]]]
