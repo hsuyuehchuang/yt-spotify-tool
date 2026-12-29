@@ -1,5 +1,17 @@
 # yt-music-tools
 
+## 本機網頁
+
+第一次使用請先完成下方環境設定。執行 `make web`，開啟 [Music Tools](http://127.0.0.1:8888/)。服務只接受本機連線，按 Ctrl+C 停止。工作進度暫存於記憶體，重啟前請匯出需要的 TXT 或 CSV。
+
+1. 貼上影片或播放清單網址，確認平台及可用動作。
+2. 若要寫入 Spotify，先在網頁登入並選擇寫入清單。僅需取得曲目時可直接用 YouTube 音樂卡片或 Shazam。
+3. 觀察進度與歌曲清單。下載的檔案保存在執行服務的電腦，請只處理有權使用的內容。
+
+將 Spotify 憑證填入本機 `.env`，變更後重啟服務。舊版曾將憑證放入版本庫，請先在 Spotify 開發者後台輪替 Secret。網頁登入使用獨立的 `.web-token`，CLI 仍使用原本的 `.cache`。如需更改網頁快取位置，啟動時設定 `SPOTIFY_TOKEN_CACHE`。CLI 需要首次登入時請先停掉佔用 8888 埠的網頁服務。
+
+開發測試請先執行 `.venv/bin/python -m pip install -r requirements-dev.txt`，再跑 `make test`。測試會複製程式至暫存目錄，隔離 HOME、金鑰與快取。
+
 ## 快速查閱
 
 首次使用先完成下方「環境需求」的安裝。每次開新終端機，請在專案目錄啟用虛擬環境：
@@ -62,13 +74,14 @@ sudo apt-get install ffmpeg  # 系統層，需另外裝
 
 | 東西 | 跟 git 走 | 新機器要做 |
 |---|---|---|
-| 程式碼 / Spotify 金鑰（`config.py`） | 會 | - |
+| 程式碼 | 會 | - |
+| Spotify 金鑰 | 不會 | 填 `.env` |
 | 套件（shazamio 等，在 `.venv`） | 不會 | `make install` |
 | ffmpeg（系統層） | 不會 | `apt install ffmpeg` |
 | ACRCloud 金鑰 | 不會 | 填 `.env`（範本 `.env.example`） |
 | Spotify 登入 token（`.cache`） | 不會 | 第一次跑開瀏覽器登入 |
 
-Spotify API：前往 [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) 建立 App，Redirect URI 填 `http://127.0.0.1:8888/callback`。Client ID / Secret 在 `config.py`。
+Spotify API：前往 [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) 建立 App，Redirect URI 填 `http://127.0.0.1:8888/callback`。將 `SPOTIFY_CLIENT_ID`、`SPOTIFY_CLIENT_SECRET` 填入 `.env`。
 ACRCloud 金鑰放 `.env`（git 忽略；`config.py` 會自動讀），三個留空就只用 Shazam。
 
 ---
@@ -98,7 +111,7 @@ python3 shazam_pipeline.py --no-spotify
 ### 第一次寫入 Spotify
 
 第一次要寫清單時會開瀏覽器要求 Spotify 登入授權，授權後 token 會存在 `.cache`，之後不再詢問。
-帳號設定在 `config.py`（Client ID / Secret / Redirect URI）。
+帳號設定在 `.env`（Client ID / Secret / Redirect URI）。
 
 ### 進階：帶參數 / 多網址 / 跑整晚
 

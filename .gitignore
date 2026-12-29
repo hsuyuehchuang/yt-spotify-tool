@@ -31,3 +31,6 @@ venv/
 *.swp
 .idea/
 .vscode/
+
+.web-token
+.pytest_cache/

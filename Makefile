@@ -2,9 +2,10 @@ VENV := .venv
 PY := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 
-.PHONY: help install run shazam test clean
+.PHONY: web help install run shazam test clean
 
 help:
+	@echo "make web       開啟本機網頁服務 http://127.0.0.1:8888/"
 	@echo "make install   建 .venv + 裝依賴 + 建 .env（clone 到新機器後先跑這個）"
 	@echo "make run       統一入口 music.py（貼網址自動分流）"
 	@echo "make shazam    Shazam/ACRCloud 辨識管線（互動）"
@@ -25,9 +26,11 @@ run:
 shazam:
 	$(PY) shazam_pipeline.py
 
+web:
+	SPOTIFY_TOKEN_CACHE="$${SPOTIFY_TOKEN_CACHE:-$(CURDIR)/.web-token}" $(PY) -m uvicorn web.app:app --host 127.0.0.1 --port 8888 --no-access-log
+
 test:
-	$(PY) test_recognizer.py
-	$(PY) -m unittest -v test_cover_match test_music
+	$(PY) run_tests.py
 
 clean:
 	rm -rf $(VENV) __pycache__ .shazam-cache
