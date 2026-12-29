@@ -1,0 +1,14 @@
+# Development & QA dependencies (offline regression + contract + Playwright E2E)
+# Install into the project virtualenv:
+#   .venv/bin/pip install -r requirements-dev.txt
+#
+# Note: Web GUI integration tests & Playwright runner also require fastapi & uvicorn
+# (declared by web-gui's requirements.txt) and either a local Chrome/Chromium binary
+# or Playwright's Chromium installed once when online:
+#   .venv/bin/playwright install chromium
+
+pytest>=8.0.0
+httpx>=0.27.0
+playwright>=1.49.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
