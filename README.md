@@ -441,6 +441,18 @@ alias bc='cd ~/Desktop/vscode/github/yt-spotify-tool && python3 bandcamp-to-mp3.
 
 下載時不自動寫入 genre（曲風）；網站提供的曲風標籤不會帶入音檔，歌名、歌手、專輯與封面照常保留。
 
+### Shazam 逐段逾時、掃描變慢
+
+辨識依賴固定為 `shazamio==0.8.1`、`shazamio-core==1.1.2`。2026-11-01 同一段音訊的對照測試中，0.9.0 兩次皆超過 20 秒逾時，0.8.1 兩次皆在一秒內命中；這是本機測試結果，不保證所有音訊或網路狀況皆如此。
+
+若已在執行掃描，先按 `Ctrl+C` 停止，再執行 `make install`、`make run`。已啟動的 Python 程序不會自動切換套件版本。`make install` 只主動升級 YouTube 下載依賴，其餘依照版本需求安裝，避免連帶升級辨識引擎。
+
+### 長 mixtape 只下載前一小時
+
+執行 `music`、貼上影片連結後選 **5：只下載前一小時 MP3**。透過 yt-dlp 的時間範圍下載與 ffmpeg 取得 00:00–01:00:00 的音訊，再轉 MP3；不足一小時的影片下載到結尾。檔案仍放在 `~/Music/YYYY-MM-DD/`，檔名加上 `[前一小時]`，與完整版分開。播放清單會對每支影片套用這個範圍。
+
+也可執行 `.venv/bin/python yt-to-mp3.py download '<影片網址>' --first-hour`。這能縮短下載與轉檔工作，但不能保證排除 HTTP 403、登入或來源限制。
+
 ### YouTube 403／Shazam 尚未開始辨識
 
 Shazam 需要先取得影片音訊，再切片辨識；「下載失敗，跳過」表示尚未進入聲紋辨識。

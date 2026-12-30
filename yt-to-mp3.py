@@ -220,7 +220,7 @@ def mode_scrape(yt_url: str) -> bool:
 # Mode 2：Direct Download
 # ──────────────────────────────────────────────
 
-def mode_download(yt_url: str) -> bool:
+def mode_download(yt_url: str, first_hour: bool = False) -> bool:
     if music.detect_platform(yt_url) != "youtube":
         print(f"[失敗] 只支援有效的 YouTube 網址: {yt_url}")
         return False
@@ -241,6 +241,8 @@ def mode_download(yt_url: str) -> bool:
 
     output_dir = make_output_dir()
     print(f"下載資料夾: {output_dir}\n")
+    if first_hour:
+        print("範圍：每支影片只下載 00:00–01:00:00；不足一小時則下載到結尾。")
 
     videos = info.get("entries") or [info]
     total = len(videos)
@@ -270,12 +272,17 @@ def mode_download(yt_url: str) -> bool:
         ],
     }
 
+    if first_hour:
+        ydl_opts["download_ranges"] = yt_dlp.utils.download_range_func(None, [(0, 3600)])
+
     for i, video in enumerate(videos, 1):
         if not video:
             continue
         vid_id = video.get("id") or video.get("url", "")
         vid_title = video.get("title", vid_id)
         fname = safe_filename(vid_title)
+        if first_hour:
+            fname += " [前一小時]"
         mp3_path = os.path.join(output_dir, fname + ".mp3")
 
         print(f"[{i}/{total}] {vid_title}")
@@ -290,7 +297,9 @@ def mode_download(yt_url: str) -> bool:
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([vid_url])
+                result = ydl.download([vid_url])
+                if result:
+                    raise RuntimeError(f"下載未完成（錯誤碼 {result}）")
             success.append(vid_title)
             print(f"  [完成] {vid_title}")
         except Exception as e:
@@ -313,14 +322,15 @@ def print_usage():
     print("  python yt-to-mp3.py                              # 互動模式（先選模式再貼網址）")
     print("  python yt-to-mp3.py scrape   <yt_playlist_url>")
     print("  python yt-to-mp3.py download <yt_playlist_or_video_url>")
+    print("  python yt-to-mp3.py download <url> --first-hour  # 只下載前一小時")
 
 
-def run_mode(mode: str, url: str) -> bool:
+def run_mode(mode: str, url: str, first_hour: bool = False) -> bool:
     """執行單一 URL，回傳是否執行成功。"""
     if mode == "scrape":
         return mode_scrape(url)
     if mode == "download":
-        return mode_download(url)
+        return mode_download(url, first_hour=True) if first_hour else mode_download(url)
     print(f"未知模式: {mode}")
     return False
 
@@ -338,7 +348,7 @@ def ask_mode() -> str | None:
     return None
 
 
-def interactive_loop(mode: str):
+def interactive_loop(mode: str, first_hour: bool = False):
     """貼一個跑一個（沿用 bandcamp-to-mp3.py 互動體驗），空白 Enter / Ctrl+C 結束。"""
     print(f"\n互動模式（{mode}）：貼上 YouTube 網址後 Enter（空白 Enter 或 Ctrl+C 結束）\n")
     try:
@@ -346,7 +356,7 @@ def interactive_loop(mode: str):
             url = input(">>> ").strip()
             if not url:
                 break
-            run_mode(mode, url)
+            run_mode(mode, url, first_hour=first_hour)
             print()
     except (KeyboardInterrupt, EOFError):
         print()
@@ -354,13 +364,15 @@ def interactive_loop(mode: str):
 
 def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
+    first_hour = "--first-hour" in args
+    args = [arg for arg in args if arg != "--first-hour"]
     if len(args) >= 2:
         mode = args[0].lower()
         if mode not in ("scrape", "download"):
             print(f"未知模式: {mode}")
             print_usage()
             return 1
-        ok = run_mode(mode, args[1])
+        ok = run_mode(mode, args[1], first_hour=True) if first_hour else run_mode(mode, args[1])
         return 0 if ok else 1
 
     if config.is_web_mode():
@@ -368,12 +380,12 @@ def main(argv=None) -> int:
         return 1
 
     if len(args) == 1 and args[0].lower() in ("scrape", "download"):
-        interactive_loop(args[0].lower())
+        interactive_loop(args[0].lower(), first_hour=first_hour)
         return 0
 
     mode = ask_mode()
     if mode:
-        interactive_loop(mode)
+        interactive_loop(mode, first_hour=first_hour)
     return 0
 
 

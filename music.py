@@ -91,6 +91,7 @@ _YT_ACTIONS = {
     "2": ("Shazam 聲紋辨識 → Spotify 清單（DJ mix / 未標記長影片）", "shazam_pipeline.py", []),
     "3": ("爬 YT 音樂卡片 → Spotify 清單", "yt-to-spotify.py", []),
     "4": ("爬 YT 音樂卡片 → 下載 MP3", "yt-to-mp3.py", ["scrape"]),
+    "5": ("只下載前一小時 MP3（每支影片 00:00–01:00:00）", "yt-to-mp3.py", ["download", "--first-hour"]),
 }
 _ACTION_TO_YT_CHOICE = {
     "download": "1",
@@ -109,7 +110,7 @@ _DIRECT_DOWNLOAD_SCRIPTS = {
 
 
 def build_command(url: str, yt_choice: str | None = None, playlist_name: str | None = None):
-    """純函式：依平台 / YouTube 選項（1-4 或 action 名稱）組出要執行的指令 list；無效回 None。"""
+    """純函式：依平台 / YouTube 選項（1-5 或 action 名稱）組出要執行的指令 list；無效回 None。"""
     plat = detect_platform(url)
     if plat is None:
         return None
@@ -134,7 +135,7 @@ def _ask_youtube(url: str):
     print("\nYouTube 網址，你要做什麼？")
     for key in sorted(_YT_ACTIONS):
         print(f"  {key}) {_YT_ACTIONS[key][0]}")
-    choice = input("選 1-4（Enter = 1）: ").strip() or "1"
+    choice = input("選 1-5（Enter = 1）: ").strip() or "1"
     if choice not in _YT_ACTIONS:
         print("無效選擇，跳過。")
         return None

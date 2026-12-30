@@ -16,7 +16,8 @@ help:
 install:
 	$(PYTHON) -m venv $(VENV)
 	$(PIP) install -U pip
-	$(PIP) install -U -r requirements.txt
+	$(PIP) install -r requirements.txt
+	$(PIP) install -U 'yt-dlp[default]>=2026.10.26' 'deno>=2.3.0'
 	@command -v ffmpeg >/dev/null 2>&1 || echo "[WARN] 找不到 ffmpeg，請執行: sudo apt-get install ffmpeg"
 	@test -f .env || (cp .env.example .env && echo "[INFO] 已建立 .env；要用 ACRCloud 請填金鑰（留空=只用 Shazam）")
 	@echo "[OK] 安裝完成。第一次寫 Spotify 會開瀏覽器登入。接著跑: make run"

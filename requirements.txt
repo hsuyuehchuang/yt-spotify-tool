@@ -10,7 +10,8 @@ requests>=2.31.0
 Pillow>=10.4.0      # Spotify 封面 / YouTube 縮圖比對
 
 # shazam_pipeline 新增
-shazamio>=0.7.0      # 需提供 Shazam().recognize(bytes) 介面
+shazamio==0.8.1      # 0.9.0 在相同音訊測試持續逾時；固定已驗證版本
+shazamio-core==1.1.2 # 與 0.8.1 一起驗證的辨識核心
 ytmusicapi>=1.5.0    # 免授權搜尋（瀑布流 Level 2）
 # ACRCloud（可選第二辨識引擎）只用 requests（上面已列），無需額外套件；
 # 金鑰用環境變數 ACRCLOUD_HOST / ACRCLOUD_ACCESS_KEY / ACRCLOUD_ACCESS_SECRET
