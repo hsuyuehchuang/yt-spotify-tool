@@ -24,7 +24,7 @@ import yt_dlp
 
 import config
 import music
-from utils import make_output_dir, safe_filename
+from utils import web_progress_options, make_output_dir, safe_filename
 
 DELAY_MIN = 1.5
 DELAY_MAX = 4.0
@@ -77,7 +77,7 @@ def download_one(url: str, output_dir: str) -> bool:
         # Keep title/artist/artwork, but never import website genre tags.
         "postprocessor_args": {"ffmpeg": ["-metadata", "genre="]},
         "writethumbnail": True,
-        "progress_hooks": [progress_hook],
+        **web_progress_options(progress_hook),
         "postprocessors": [
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "0"},
             {"key": "EmbedThumbnail"},

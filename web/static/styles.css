@@ -807,3 +807,24 @@ body {
   .tips { grid-template-columns: 1fr; gap: 14px; }
   .url-input { font-size: 16px; }
 }
+
+.folder-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 16px;
+  margin-top: 16px;
+  background: var(--bg-input);
+  border-radius: var(--radius-sm);
+}
+.folder-info { flex: 1 1 200px; min-width: 0; font-size: .92rem; }
+#folderPath { display: block; margin-top: 5px; color: #acbeb5; overflow-wrap: anywhere; }
+.transfer-status { margin: 0 0 10px; color: #8deab1; overflow-wrap: anywhere; }
+.card-logs { padding-block: 12px; }
+.card-logs .card-head { margin-bottom: 0; }
+.card-logs .log-console { margin-top: 12px; }
+@media (max-width: 550px) {
+  .folder-info { flex-basis: 100%; }
+  .folder-options .btn { flex: 1; }
+}

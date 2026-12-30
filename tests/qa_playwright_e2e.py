@@ -153,12 +153,12 @@ async def mock_subprocess_exec(*_args, **_kwargs):
     class _FakeStdout:
         def __init__(self):
             self._chunks = [
-                b"[1/2] Downloading track 50%\n",
-                b"[2/2] Completed 100%\n",
+                b"[1/2] Track A\nYT_PROGRESS [50, 10]\n",
+                b"[2/2] Track B\nYT_PROGRESS [100, null]\n",
             ]
 
         async def read(self, _n: int = 4096) -> bytes:
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.55)
             return self._chunks.pop(0) if self._chunks else b""
 
     class _FakeProc:
@@ -329,6 +329,13 @@ def _run_viewport_acceptance(browser, base_url: str, viewport_name: str, vp_cfg:
         )
         action_cards = page.locator("#actionGrid .action-card")
         assert action_cards.count() == 4, f"[{viewport_name}] Expected 4 YouTube actions, got {action_cards.count()}"
+        page.route("**/api/folders/pick", lambda r: r.fulfill(json={"id":"picked","path":"/tmp/測試 音樂"}))
+        page.locator("#pickFolder").click()
+        page.locator("#resetFolder").wait_for(state="visible", timeout=3000)
+        assert page.locator("#folderPath").inner_text() == "/tmp/測試 音樂"
+        _assert_no_horizontal_overflow(page, f"{viewport_name}:folder")
+        page.locator("#resetFolder").click()
+        assert "~/Music" in page.locator("#folderPath").inner_text()
         url_input.fill(SPOTIFY_URL)
         assert page.locator("#actionSection").is_hidden(), "URL edit retained old actions"
 
@@ -380,6 +387,9 @@ def _run_viewport_acceptance(browser, base_url: str, viewport_name: str, vp_cfg:
         # Verify Spotify playlist banner & logs
         page.locator("#playlistBanner").wait_for(state="visible", timeout=5000)
         assert page.locator("#playlistLink").get_attribute("href") == "https://open.spotify.com/playlist/qaMockPlaylist123"
+        assert page.locator("#logConsole").is_hidden()
+        page.locator("#toggleLogsBtn").click()
+        assert page.locator("#logConsole").is_visible()
         assert page.locator("#logConsole .log-line").count() >= 2
         assert sse_seen["count"] >= 1, f"[{viewport_name}] Expected live SSE connection to /events"
         _assert_no_horizontal_overflow(page, f"{viewport_name}:results")
@@ -423,6 +433,17 @@ def _run_viewport_acceptance(browser, base_url: str, viewport_name: str, vp_cfg:
         )
         assert cancel_btn.is_hidden(), f"[{viewport_name}] #cancelJobBtn should hide after cancellation"
         _assert_no_horizontal_overflow(page, f"{viewport_name}:cancelled")
+
+        # Verify a partial transfer and its final state, without fetching media.
+        _resolve_url_via_ui(page, SPOTIFY_URL)
+        page.locator("#startJobBtn").click()
+        page.wait_for_function("() => document.querySelector('#metricPct').textContent === '25%'", timeout=5000)
+        assert page.locator("#metricHits").inner_text() == "1 / 2"
+        assert "Track A" in page.locator("#transferStatus").inner_text()
+        assert page.locator("#progressBarWrap").get_attribute("aria-valuenow") == "25"
+        page.wait_for_function("() => document.querySelector('#metricPct').textContent === '100%'", timeout=5000)
+        assert "YT_PROGRESS" not in page.locator("#logConsole").text_content()
+        _assert_no_horizontal_overflow(page, f"{viewport_name}:download")
 
         # 7. History list & Logout
         page.locator("#historySection").wait_for(state="visible", timeout=5000)

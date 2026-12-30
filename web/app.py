@@ -28,6 +28,7 @@ from .auth import (
     SpotifyConfigError,
     SpotifyStateError,
 )
+from .folders import FolderChoices, pick_folder
 from .jobs import JobManager, SERVICE_ACTIONS, ServiceRunner, SubprocessFactory
 from .security import (
     LocalSecurityMiddleware,
@@ -75,6 +76,7 @@ class CreateJobRequest(BaseModel):
     refresh: bool = False
     acrcloud: bool = False
     spotify: bool | None = None
+    folder_id: str | None = None
 
 
 def _render_oauth_error_html(title: str, message: str) -> str:
@@ -163,6 +165,19 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
     @application.get("/", response_class=FileResponse)
     async def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
+
+    folders = FolderChoices()
+    picker_lock = asyncio.Lock()
+
+    @application.post("/api/folders/pick")
+    async def select_folder(request: Request):
+        if request.headers.get("x-yt-folder") != "pick":
+            raise HTTPException(403, "請從本機網頁選擇資料夾。")
+        if picker_lock.locked():
+            raise HTTPException(409, "已有選擇視窗開啟。")
+        async with picker_lock:
+            path = await asyncio.to_thread(pick_folder)
+            return folders.register(path) if path else None
 
     @application.post("/api/resolve")
     async def resolve_url(body: ResolveRequest) -> dict[str, Any]:
@@ -283,7 +298,13 @@ def create_app(settings: WebSettings | None = None) -> FastAPI:
                 sp_client = await asyncio.to_thread(auth_manager.get_spotify_client)
                 use_spotify = sp_client is not None
 
+        output_dir = None
+        if body.folder_id is not None:
+            if action in SERVICE_ACTIONS:
+                raise HTTPException(400, "只有下載工作可以指定資料夾。")
+            output_dir = folders.lookup(body.folder_id)
         job = await job_manager.create_job(
+            output_dir=output_dir,
             url=url,
             platform=platform,
             action=action,

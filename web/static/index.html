@@ -59,7 +59,16 @@
             <div class="section-label">選擇執行動作</div>
             <div class="action-grid" id="actionGrid" role="radiogroup" aria-label="可用動作"></div>
 
-            <div id="serviceOptions" class="options-box hidden">
+            <div id="folderOptions" class="folder-options">
+            <div class="folder-info">
+              <strong>儲存位置</strong>
+              <span id="folderPath" aria-live="polite">~/Music/日期/</span>
+            </div>
+            <button type="button" class="btn btn-secondary" id="pickFolder">選擇資料夾</button>
+            <button type="button" class="btn btn-ghost hidden" id="resetFolder">恢復預設</button>
+          </div>
+
+          <div id="serviceOptions" class="options-box hidden">
               <div class="option-row">
                 <label class="field-label" for="playlistNameInput">
                   Spotify 播放清單名稱 <span class="muted">（選填，留空使用影片標題）</span>
@@ -129,7 +138,8 @@
 
           <p class="job-meta" id="jobMeta"></p>
 
-          <div class="progress-wrap" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressBarWrap">
+          <p class="transfer-status hidden" id="transferStatus"></p>
+          <div class="progress-wrap" aria-label="整體進度" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressBarWrap">
             <div class="progress-track">
               <div class="progress-fill" id="progressFill"></div>
             </div>
@@ -141,11 +151,11 @@
               <strong class="metric-value" id="metricPct">0%</strong>
             </div>
             <div class="metric-tile">
-              <span class="metric-label">已命中 / 項目</span>
+              <span class="metric-label" id="hitLabel">已命中</span>
               <strong class="metric-value" id="metricHits">0</strong>
             </div>
             <div class="metric-tile">
-              <span class="metric-label">預估剩餘時間</span>
+              <span class="metric-label" id="etaLabel">預估剩餘時間</span>
               <strong class="metric-value" id="metricEta">--:--</strong>
             </div>
           </div>
@@ -197,18 +207,18 @@
         <section class="card card-logs hidden" id="logsSection" aria-labelledby="logsHeading">
           <div class="card-head wrap">
             <div class="job-title-group">
-              <h2 id="logsHeading">即時日誌</h2>
+              <h2 id="logsHeading">詳細紀錄</h2>
               <span class="count-pill" id="logsCountBadge">0 行</span>
             </div>
             <div class="log-controls">
-              <label class="inline-check" for="autoScrollCheck">
+              <label class="inline-check hidden" id="scrollOption" for="autoScrollCheck">
                 <input id="autoScrollCheck" type="checkbox" checked />
                 <span>自動捲動</span>
               </label>
-              <button class="btn btn-ghost btn-sm" id="toggleLogsBtn" type="button">收合</button>
+              <button class="btn btn-ghost btn-sm" id="toggleLogsBtn" type="button" aria-expanded="false" aria-controls="logConsole">展開</button>
             </div>
           </div>
-          <div class="log-console" id="logConsole" role="log" aria-live="off"></div>
+          <div class="log-console hidden" id="logConsole" role="log" aria-live="off"></div>
         </section>
 
         <section class="card card-history hidden" id="historySection" aria-labelledby="historyHeading">
@@ -221,7 +231,7 @@
       </main>
 
       <aside class="tips" aria-label="使用說明">
-        <div><strong>01　下載 MP3</strong>檔案依日期存入這台電腦的 Music 資料夾。</div>
+        <div><strong>01　下載 MP3</strong>自行選擇儲存位置，或依日期存入本機的 Music 資料夾。</div>
         <div><strong>02　找出歌名</strong>YouTube 影片可先讀取音樂卡片。長篇混音則適合用 Shazam 逐段辨識。</div>
         <div><strong>03　保存歌單</strong>匯出 TXT 或 CSV 不需登入。若要寫入 Spotify，請先在 .env 設定憑證並登入。</div>
       </aside>

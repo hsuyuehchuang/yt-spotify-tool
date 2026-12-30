@@ -13,6 +13,7 @@ import json
 import sys
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -461,8 +462,11 @@ def test_download_subprocesses_use_music_build_command_env_and_closed_stdin(tmp_
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url=BASE_URL
         ) as client:
+            with patch("web.app.pick_folder", return_value=tmp_path):
+                picked = await client.post("/api/folders/pick", headers={"X-YT-Folder": "pick"})
             for idx, (url, action, expected_cmd) in enumerate(cases):
-                resp = await client.post("/api/jobs", json={"url": url, "action": action})
+                folder_id = picked.json()["id"] if idx % 2 == 0 else None
+                resp = await client.post("/api/jobs", json={"url": url, "action": action, "folder_id": folder_id})
                 assert resp.status_code == 200
                 job_id = resp.json()["job_id"]
                 await asyncio.sleep(0.05)
@@ -479,6 +483,7 @@ def test_download_subprocesses_use_music_build_command_env_and_closed_stdin(tmp_
                 assert call["kwargs"]["stdin"] == asyncio.subprocess.DEVNULL
                 env = call["kwargs"]["env"]
                 assert env["YT_TOOL_WEB"] == "1"
+                assert env.get("YT_DOWNLOAD_DIR") == (str(tmp_path) if folder_id else None)
                 cache_env = Path(env["SPOTIFY_TOKEN_CACHE"])
                 assert cache_env.is_absolute()
                 assert cache_env == (tmp_path / ".cache").resolve()

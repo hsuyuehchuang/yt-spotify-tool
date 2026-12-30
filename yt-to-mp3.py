@@ -24,6 +24,7 @@ import config
 import music
 import youtube_cards
 from utils import (
+    web_progress_options,
     artist_matches,
     make_output_dir,
     print_summary,
@@ -52,6 +53,7 @@ def download_as_mp3(video_url: str, output_path: str) -> bool:
         "postprocessor_args": {"ffmpeg": ["-metadata", "genre="]},
         "outtmpl": output_path,
         "writethumbnail": True,
+        **web_progress_options(),
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
@@ -264,7 +266,7 @@ def mode_download(yt_url: str, first_hour: bool = False) -> bool:
         # Keep title/artist/artwork, but never import website genre tags.
         "postprocessor_args": {"ffmpeg": ["-metadata", "genre="]},
         "writethumbnail": True,
-        "progress_hooks": [progress_hook],
+        **web_progress_options(progress_hook),
         "postprocessors": [
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "0"},
             {"key": "EmbedThumbnail"},

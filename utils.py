@@ -19,7 +19,12 @@ def youtube_runtime_options() -> dict:
 
 
 def make_output_dir() -> str:
-    """所有下載統一放到 ~/Music/YYYY-MM-DD，不受啟動時的工作目錄影響。"""
+    """Web selections apply only to the current child process."""
+    if os.getenv("YT_TOOL_WEB") == "1" and os.getenv("YT_DOWNLOAD_DIR"):
+        dest = Path(os.environ["YT_DOWNLOAD_DIR"])
+        if not dest.is_dir() or dest.resolve() != dest:
+            raise ValueError("下載資料夾已失效，請重新選擇。")
+        return str(dest)
     path = Path.home() / "Music" / datetime.date.today().isoformat()
     path.mkdir(parents=True, exist_ok=True)
     return str(path)
@@ -96,3 +101,23 @@ def print_summary(success, skipped, failed, header: str = "完成"):
     if failed:
         for f in failed:
             print(f"  - 失敗: {f}")
+
+def web_progress_options(cli_hook=None):
+    """Emit bounded, machine-readable progress without changing CLI output."""
+    if os.environ.get("YT_TOOL_WEB") != "1":
+        return {"progress_hooks": [cli_hook]} if cli_hook else {}
+    last = None
+
+    def report(data):
+        nonlocal last
+        phase = data.get("status")
+        if phase not in ("downloading", "finished"):
+            return
+        total = data.get("total_bytes") or data.get("total_bytes_estimate")
+        pct = int(100 * (data.get("downloaded_bytes") or 0) / total) if total else 0
+        update = (100 if phase == "finished" else min(99, pct), data.get("eta"))
+        if update != last:
+            last = update
+            print("YT_PROGRESS " + json.dumps(update), flush=True)
+
+    return {"progress_hooks": [report], "noprogress": True}

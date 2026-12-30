@@ -6,7 +6,7 @@ import sys
 import yt_dlp
 
 import music
-from utils import make_output_dir
+from utils import web_progress_options, make_output_dir
 
 
 def download_one(url: str, output_dir: str) -> bool:
@@ -22,6 +22,7 @@ def download_one(url: str, output_dir: str) -> bool:
             output_dir, "%(title).100s [%(id)s].%(ext)s"
         ),
         "overwrites": False,
+        **web_progress_options(),
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",

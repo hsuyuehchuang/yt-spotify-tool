@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import csv
 import importlib
 import io
@@ -29,7 +30,7 @@ TERMINAL_STATUSES = frozenset({"completed", "partial", "failed", "cancelled"})
 SERVICE_ACTIONS = frozenset({"cards", "shazam"})
 DOWNLOAD_ACTIONS = frozenset({"download", "scrape_download"})
 
-_PCT_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d+)?)\s*%")
+_TRANSFER = re.compile(r"YT_PROGRESS \[(\d{1,3}), (null|\d{1,9})\]")
 _ITEM_COUNT_RE = re.compile(r"\[(\d+)\s*/\s*(\d+)\]")
 
 _STATUS_LABELS: dict[str, str] = {
@@ -66,6 +67,7 @@ class JobRecord:
     platform: str
     action: str
     playlist_name: str | None = None
+    output_dir: str | None = None
     fine: bool = False
     refresh: bool = False
     acrcloud: bool = False
@@ -98,6 +100,7 @@ class JobRecord:
             "platform": self.platform,
             "action": self.action,
             "playlist_name": self.playlist_name,
+            "output_dir": self.output_dir,
             "options": {
                 "fine": self.fine,
                 "refresh": self.refresh,
@@ -283,6 +286,7 @@ class JobManager:
             job.playlist_url = sanitize_spotify_url(playlist_url)
         if status == "completed" and job.progress.get("pct", 0) < 100:
             job.progress = {
+                **job.progress,
                 "pct": 100,
                 "hits": max(int(job.progress.get("hits", 0)), len(job.songs)),
                 "eta": 0,
@@ -347,6 +351,7 @@ class JobManager:
         acrcloud: bool = False,
         spotify: bool = False,
         sp: Any = None,
+        output_dir: str | None = None,
     ) -> JobRecord:
         self.cleanup_expired_jobs()
         now = self._now()
@@ -356,6 +361,7 @@ class JobManager:
             url=url,
             platform=platform,
             action=action,
+            output_dir=output_dir,
             playlist_name=playlist_name,
             fine=bool(fine),
             refresh=bool(refresh),
@@ -477,32 +483,34 @@ class JobManager:
         cleaned = self._redact(raw_line).strip()
         if not cleaned:
             return
-        job.logs.append(cleaned)
-        self._publish(job, "log", {"type": "log", "message": cleaned})
+        transfer = _TRANSFER.fullmatch(cleaned)
+        item = _ITEM_COUNT_RE.match(cleaned)
+        if not transfer:
+            job.logs.append(cleaned)
+            self._publish(job, "log", {"type": "log", "message": cleaned})
+        if item:
+            current, total = map(int, item.groups())
+            if not 1 <= current <= total:
+                return
+            title = cleaned[item.end():].strip()
+            fraction, eta = 0, None
+        elif transfer:
+            current = job.progress.get("current", 1)
+            total = job.progress.get("total", 1)
+            title = job.progress.get("title", "")
+            fraction = min(100, int(transfer[1]))
+            eta = None if transfer[2] == "null" else int(transfer[2])
+        else:
+            return
 
-        # Best-effort progress extraction from download script output
-        updated = False
-        pct = job.progress.get("pct", 0)
-        hits = job.progress.get("hits", 0)
-
-        pct_match = _PCT_RE.search(cleaned)
-        if pct_match:
-            pct = _normalize_pct(pct_match.group(1), fallback=pct)
-            updated = True
-
-        count_match = _ITEM_COUNT_RE.search(cleaned)
-        if count_match:
-            current = int(count_match.group(1))
-            total = int(count_match.group(2))
-            if total > 0:
-                hits = max(hits, current)
-                if not pct_match:
-                    pct = _normalize_pct((current / total) * 100.0, fallback=pct)
-                updated = True
-
-        if updated:
-            job.progress = {"pct": pct, "hits": hits, "eta": None}
-            self._publish(job, "progress", {"type": "progress", **job.progress})
+        # An item header starts a track. Only a successful process exit means 100%.
+        overall = ((current - 1) * 100 + fraction) / total
+        job.progress = {
+            "pct": max(job.progress["pct"], min(99.9, _normalize_pct(overall))),
+            "current": current, "total": total, "title": title,
+            "hits": current, "eta": eta, "converting": fraction == 100,
+        }
+        self._publish(job, "progress", {"type": "progress", **job.progress})
 
     async def _terminate_process(self, proc: Any) -> None:
         if proc is None:
@@ -542,6 +550,9 @@ class JobManager:
             return
 
         env = os.environ.copy()
+        env.pop("YT_DOWNLOAD_DIR", None)
+        if job.output_dir:
+            env["YT_DOWNLOAD_DIR"] = job.output_dir
         env["YT_TOOL_WEB"] = "1"
         env["SPOTIFY_TOKEN_CACHE"] = str(self.auth_manager.cache_path)
         env["PYTHONUNBUFFERED"] = "1"
@@ -559,12 +570,13 @@ class JobManager:
             job.process = proc
 
             if proc.stdout is not None:
+                decoder = codecs.getincrementaldecoder("utf-8")("replace")
                 buffer = ""
                 while True:
                     chunk = await proc.stdout.read(4096)
                     if not chunk:
                         break
-                    text = chunk.decode("utf-8", errors="replace") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
+                    text = decoder.decode(chunk) if isinstance(chunk, (bytes, bytearray)) else str(chunk)
                     buffer += text
                     while True:
                         nl_idx = buffer.find("\n")
@@ -576,6 +588,7 @@ class JobManager:
                         line = buffer[:split_at]
                         buffer = buffer[split_at + 1 :]
                         self._emit_download_line(job, line)
+                buffer += decoder.decode(b"", final=True)
                 if buffer.strip():
                     self._emit_download_line(job, buffer)
 

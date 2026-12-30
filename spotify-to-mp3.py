@@ -29,7 +29,7 @@ import config
 import music
 import spotify_client
 from cover_match import match_by_cover
-from utils import artist_matches, make_output_dir, print_summary, safe_filename, title_matches, youtube_runtime_options
+from utils import web_progress_options, artist_matches, make_output_dir, print_summary, safe_filename, title_matches, youtube_runtime_options
 
 # 時長誤差容許範圍（秒）
 DURATION_TOLERANCE_SEC = 5
@@ -204,6 +204,7 @@ def download_track(video_id: str, output_path: str) -> bool:
         # Keep title/artist/artwork, but never import website genre tags.
         "postprocessor_args": {"ffmpeg": ["-metadata", "genre="]},
         "outtmpl": output_path,
+        **web_progress_options(),
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",

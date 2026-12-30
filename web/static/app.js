@@ -61,7 +61,9 @@
     activeJobStatus: null,
     songs: [],
     logsCount: 0,
-    logsCollapsed: false,
+    logsCollapsed: true,
+    folder: null,
+    downloading: false,
     eventSource: null,
     lastEventId: 0,
     reconnectTimer: null,
@@ -287,6 +289,7 @@
     const isService = state.selectedAction === "cards" || state.selectedAction === "shazam";
     const isShazam = state.selectedAction === "shazam";
 
+    document.getElementById("folderOptions").classList.toggle("hidden", isService);
     el.serviceOptions.classList.toggle("hidden", !isService);
     document.querySelectorAll(".shazam-only").forEach((node) => {
       node.classList.toggle("hidden", !isShazam);
@@ -296,7 +299,7 @@
       ? el.optSpotify.checked
         ? "完成後會自動寫入 Spotify 播放清單並可匯出歌單"
         : "僅執行辨識與歌單匯出（不寫入 Spotify）"
-      : "以非互動背景程序下載音訊至本機音樂資料夾";
+      : "選擇的位置會套用到本頁後續下載";
 
     el.actionSection.classList.remove("hidden");
   }
@@ -364,7 +367,14 @@
     el.progressFill.style.width = `${pct}%`;
     el.progressBarWrap.setAttribute("aria-valuenow", String(pct));
     el.metricPct.textContent = `${pct}%`;
-    el.metricHits.textContent = String(hits);
+    el.metricHits.textContent = state.downloading
+      ? (progress.total ? `${progress.current} / ${progress.total}` : "—") : String(hits);
+    const line = document.getElementById("transferStatus");
+    line.classList.toggle("hidden", !state.downloading || TERMINAL_STATUSES.has(state.activeJobStatus));
+    if (state.downloading) {
+      const phase = progress.converting ? "轉換 MP3 中" : progress.current ? "下載中" : "準備下載";
+      line.textContent = progress.title ? `${phase} · ${progress.title}` : phase;
+    }
     el.metricEta.textContent = eta === null || eta === undefined ? "--:--" : formatMmss(eta);
   }
 
@@ -487,7 +497,11 @@
     const platLabel = PLATFORM_LABELS[job.platform] || job.platform;
     const actLabel = (ACTION_META[job.action] && ACTION_META[job.action].title) || job.action;
     const namePart = job.playlist_name ? `・清單：${job.playlist_name}` : "";
-    el.jobMeta.textContent = `工作編號 ${job.job_id}・${platLabel}・${actLabel}${namePart}`;
+    state.downloading = !showSongs;
+    document.getElementById("hitLabel").textContent = showSongs ? "已命中" : "目前項目";
+    document.getElementById("etaLabel").textContent = showSongs ? "預估剩餘時間" : "本首預估剩餘";
+    const destination = showSongs ? "" : " → " + (job.output_dir || "~/Music/日期/");
+    el.jobMeta.textContent = `${platLabel}・${actLabel}${namePart}${destination}`;
 
     el.exportTxtBtn.href = `/api/jobs/${encodeURIComponent(job.job_id)}/tracklist?format=txt`;
     el.exportCsvBtn.href = `/api/jobs/${encodeURIComponent(job.job_id)}/tracklist?format=csv`;
@@ -647,6 +661,7 @@
     const payload = {
       url: state.resolved.url,
       action: state.selectedAction,
+      folder_id: isService ? null : state.folder?.id || null,
       playlist_name: isService ? el.playlistNameInput.value.trim() || null : null,
       fine: isShazam ? Boolean(el.optFine.checked) : false,
       refresh: isShazam ? Boolean(el.optRefresh.checked) : false,
@@ -773,6 +788,29 @@
       renderPlatformAndActions();
     });
 
+    const pick = document.getElementById("pickFolder");
+    const reset = document.getElementById("resetFolder");
+    function showFolder(folder) {
+      state.folder = folder;
+      document.getElementById("folderPath").textContent = folder?.path || "~/Music/日期/";
+      reset.classList.toggle("hidden", !folder);
+    }
+    reset.addEventListener("click", () => showFolder(null));
+    pick.addEventListener("click", async () => {
+      pick.disabled = reset.disabled = el.startJobBtn.disabled = true;
+      pick.textContent = "請在系統視窗選擇…";
+      try {
+        const folder = await apiJson("/api/folders/pick", {
+          method: "POST", headers: { "X-YT-Folder": "pick" },
+        });
+        if (folder) showFolder(folder);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        pick.disabled = reset.disabled = el.startJobBtn.disabled = false;
+        pick.textContent = "選擇資料夾";
+      }
+    });
     el.startJobBtn.addEventListener("click", startJob);
     el.cancelJobBtn.addEventListener("click", cancelActiveJob);
     el.refreshHistoryBtn.addEventListener("click", refreshHistory);
@@ -790,6 +828,9 @@
     el.toggleLogsBtn.addEventListener("click", () => {
       state.logsCollapsed = !state.logsCollapsed;
       el.logConsole.classList.toggle("hidden", state.logsCollapsed);
+      el.toggleLogsBtn.setAttribute("aria-expanded", String(!state.logsCollapsed));
+      document.getElementById("scrollOption").classList.toggle("hidden", state.logsCollapsed);
+      if (!state.logsCollapsed && el.autoScrollCheck.checked) el.logConsole.scrollTop = el.logConsole.scrollHeight;
       el.toggleLogsBtn.textContent = state.logsCollapsed ? "展開" : "收合";
     });
 
