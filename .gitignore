@@ -24,6 +24,7 @@ __pycache__/
 *.pyc
 *.pyo
 .venv/
+.venv-mac/
 venv/
 
 # OS / Editor

@@ -15,6 +15,8 @@ def main():
         work.mkdir()
         home.mkdir()
         shutil.copyfile(root / ".env.example", work / ".env.example")
+        for name in ("start.command", "start.sh", "requirements.txt"):
+            shutil.copyfile(root / name, work / name)
         for path in root.glob("*.py"):
             shutil.copyfile(path, work / path.name)
         for name in ("web", "tests"):

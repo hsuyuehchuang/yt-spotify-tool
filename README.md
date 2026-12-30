@@ -15,7 +15,7 @@ git pull --ff-only origin main
 ./start.command
 ```
 
-首次啟動會建立專案專用的 `.venv`、安裝 Python 套件，再開啟預設瀏覽器。若缺少 Python 3.10 以上版本或 FFmpeg，腳本會用 [Homebrew](https://brew.sh/) 安裝缺少的工具。若尚未安裝 Homebrew 且缺少工具，請先安裝 Homebrew，然後重跑啟動指令。
+首次啟動會建立專案專用的 `.venv`、安裝 Python 套件，再開啟預設瀏覽器。辨識套件在 macOS 使用 Python 3.10–3.12。若原本的 `.venv` 不相容，會保留它並改用 `.venv-mac`。若缺少相容的 Python 或 FFmpeg，腳本會用 [Homebrew](https://brew.sh/) 安裝缺少的工具。若尚未安裝 Homebrew 且缺少工具，請先安裝 Homebrew，然後重跑啟動指令。
 
 日後可直接雙擊 Finder 裡的 `start.command`。服務運行時請保持終端機開啟。Mac 和 Ubuntu 各自執行本機服務，兩台都用 `http://127.0.0.1:8888/`，互不依賴。Mac 的 MP3 儲存在 `~/Music/YYYY-MM-DD/`。在 Finder 按 ⌘⇧G，輸入 `~/Music` 即可找到。帳號設定與登入狀態也各自保留在本機。
 
