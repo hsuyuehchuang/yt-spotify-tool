@@ -1,5 +1,11 @@
 # yt-music-tools
 
+## Ubuntu 桌面啟動
+
+在專案目錄執行一次 `./install-ubuntu-launcher.sh`，之後雙擊桌面上的 **YT Music Tools**，或按 Super 鍵搜尋同名應用程式。若出現信任提示，右鍵點選捷徑並選擇「允許啟動」。專案移動位置後請重新安裝捷徑。
+
+Ubuntu 的檔案管理員可能用文字編輯器開啟 `start.command`。需要查看啟動訊息時，請在終端機執行 `./start.command`。新機器可先執行 `sudo apt install python3 python3-venv ffmpeg curl xdg-utils`。
+
 ## MacBook 快速啟動
 
 用 Mac 上的 VS Code 開啟本機專案資料夾，在終端機執行下列指令。若視窗左下角顯示 SSH 連到 Ubuntu，請先切回 Mac 本機視窗。
