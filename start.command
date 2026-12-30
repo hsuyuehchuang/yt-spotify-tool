@@ -24,12 +24,17 @@ case "$platform" in
 esac
 
 ready() {
-  curl -q --noproxy '*' -fsS --max-time 2 "$url" 2>/dev/null | grep -q '<title>YT Music Tools'
+  curl -q --noproxy '*' -fsS --max-time 2 "$url" 2>/dev/null | LC_ALL=C grep -Fq '<title>YT Music Tools'
 }
 
 open_page() {
   echo "服務已就緒。若瀏覽器沒有開啟，請直接前往 $url"
-  "$opener" "$url" || echo "無法自動啟動瀏覽器，請手動開啟 $url" >&2
+  if "$opener" "$url"; then return 0; fi
+  if [[ $platform == Darwin ]]; then
+    echo "預設瀏覽器無法啟動，改用 Safari。"
+    if "$opener" -a Safari "$url"; then return 0; fi
+  fi
+  echo "無法自動啟動瀏覽器，請手動開啟 $url" >&2
 }
 
 if ready; then

@@ -53,3 +53,10 @@ exit 0
     assert old.read_text().endswith("exit 1\n")
     assert ".venv-mac/bin/python" in (work / "launched").read_text()
     assert (work / "opened").read_text().splitlines() == ["http://127.0.0.1:8888/"] * 2
+
+    # The app is already running, but the default URL handler fails.
+    tool(tools / "mock-open", 'test "$1" = -a || exit 1; echo "$2 $3" > fallback')
+    subprocess.run(["/bin/bash", str(work / "start.command")], cwd=tmp_path,
+                   env={"PATH": f"{tools}:/usr/bin:/bin", "HOME": str(tmp_path)},
+                   timeout=12, check=True)
+    assert (work / "fallback").read_text().strip() == "Safari http://127.0.0.1:8888/"
