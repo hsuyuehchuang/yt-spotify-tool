@@ -1,5 +1,18 @@
 # yt-music-tools
 
+## MacBook 快速啟動
+
+用 Mac 上的 VS Code 開啟本機專案資料夾，在終端機執行下列指令。若視窗左下角顯示 SSH 連到 Ubuntu，請先切回 Mac 本機視窗。
+
+```bash
+git pull --ff-only origin main
+./start.command
+```
+
+首次啟動會建立專案專用的 `.venv`、安裝 Python 套件，再開啟預設瀏覽器。若缺少 Python 3.10 以上版本或 FFmpeg，腳本會用 [Homebrew](https://brew.sh/) 安裝缺少的工具。若尚未安裝 Homebrew 且缺少工具，請先安裝 Homebrew，然後重跑啟動指令。
+
+日後可直接雙擊 Finder 裡的 `start.command`。服務運行時請保持終端機開啟。Mac 和 Ubuntu 各自執行本機服務，兩台都用 `http://127.0.0.1:8888/`，互不依賴。Mac 的 MP3 儲存在 `~/Music/YYYY-MM-DD/`。在 Finder 按 ⌘⇧G，輸入 `~/Music` 即可找到。帳號設定與登入狀態也各自保留在本機。
+
 ## 本機網頁
 
 第一次使用請先完成下方環境設定。執行 `./start.sh` 或 `make web`，開啟 [Music Tools](http://127.0.0.1:8888/)。服務只接受本機連線，按 Ctrl+C 停止。工作進度暫存於記憶體，重啟前請匯出需要的 TXT 或 CSV。
