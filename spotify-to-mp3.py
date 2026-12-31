@@ -71,9 +71,13 @@ def get_spotify_tracks(playlist_url: str, sp=None) -> tuple[str, list[dict]]:
 
     while True:
         resp = sp.playlist_items(playlist_id, offset=offset, limit=100)
-        for item in resp["items"]:
+        items = resp["items"]
+        for item in items:
+            if not item:
+                continue
             t = item.get("item") or item.get("track")
-            if not t:
+            # Spotipy also requests podcast episodes, which have no track album.
+            if not t or t.get("type", "track") != "track":
                 continue
             # Always use this song's album/single artwork, never playlist.images.
             images = t["album"].get("images") or []
@@ -86,7 +90,9 @@ def get_spotify_tracks(playlist_url: str, sp=None) -> tuple[str, list[dict]]:
             })
         if not resp.get("next"):
             break
-        offset += 100
+        if not items:
+            raise ValueError("Spotify 回傳空白分頁，無法繼續讀取播放清單。")
+        offset += len(items)
 
     return playlist_name, tracks
 
@@ -255,6 +261,9 @@ def download_playlist(playlist_url: str, output_base: str | None = None) -> bool
         playlist_name, tracks = get_spotify_tracks(playlist_url)
     except Exception as exc:
         print(f"[失敗] 無法讀取 Spotify 播放清單: {exc}", flush=True)
+        return False
+    if not tracks:
+        print("[失敗] 播放清單中沒有可讀取的音樂曲目。", flush=True)
         return False
 
     output_dir = output_base or make_output_dir()

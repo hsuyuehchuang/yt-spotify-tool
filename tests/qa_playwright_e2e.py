@@ -312,6 +312,24 @@ def _run_viewport_acceptance(browser, base_url: str, viewport_name: str, vp_cfg:
         )
         page.locator("#loginBtn").wait_for(state="visible", timeout=5000)
 
+        # No client settings and no login are distinct blockers for Spotify only.
+        page.route("**/api/auth/status", lambda r: r.fulfill(
+            json={"configured": False, "authenticated": False, "acrcloud_configured": False}
+        ))
+        page.reload(wait_until="networkidle")
+        _resolve_url_via_ui(page, SPOTIFY_URL + "?si=qa")
+        page.locator("#resolveHint").filter(has_text=".env").wait_for(timeout=3000)
+        assert page.locator("#startJobBtn").is_hidden()
+        assert page.locator("#loginBtn").is_hidden()
+        _assert_no_horizontal_overflow(page, f"{viewport_name}:spotify-config")
+        _resolve_url_via_ui(page, YOUTUBE_FAST_URL)
+        page.locator("#startJobBtn").wait_for(state="visible", timeout=3000)
+        page.unroute("**/api/auth/status")
+        page.reload(wait_until="networkidle")
+        _resolve_url_via_ui(page, SPOTIFY_URL)
+        page.locator("#resolveHint").filter(has_text="登入 Spotify").wait_for(timeout=3000)
+        assert page.locator("#startJobBtn").is_hidden()
+
         # 2. Local OAuth login flow (/login -> cookie -> /callback -> /?auth=success)
         page.locator("#loginBtn").click()
         page.wait_for_function(
@@ -455,6 +473,7 @@ def _run_viewport_acceptance(browser, base_url: str, viewport_name: str, vp_cfg:
             timeout=5000,
         )
 
+        assert page.locator("#startJobBtn").is_hidden(), "Spotify action remained available after logout"
         assert not blocked_urls, f"[{viewport_name}] Blocked external network attempts: {blocked_urls}"
         assert not page_errors, f"[{viewport_name}] Unhandled page errors: {page_errors}"
         assert not console_errors, f"[{viewport_name}] Browser console errors: {console_errors}"

@@ -54,7 +54,7 @@
   };
 
   const state = {
-    auth: { authenticated: false, configured: false, acrcloud_configured: false },
+    auth: null,
     resolved: { url: "", platform: null, actions: [] },
     selectedAction: null,
     activeJobId: null,
@@ -194,9 +194,11 @@
       state.auth = data;
       renderAuthStatus();
     } catch {
+      state.auth = null;
       el.authBadge.className = "status-pill status-err";
       el.authBadgeText.textContent = "無法取得授權狀態";
     }
+    if (state.resolved.platform === "spotify") renderPlatformAndActions();
   }
 
   function renderAuthStatus() {
@@ -252,6 +254,20 @@
     el.platformBadge.textContent = label;
     el.platformBadge.className = `platform-pill platform-${platform}`;
     el.platformBadge.classList.remove("hidden");
+
+    if (platform === "spotify" && !state.auth?.authenticated) {
+      state.selectedAction = null;
+      el.actionSection.classList.add("hidden");
+      if (!state.auth) {
+        setResolveHint("尚未確認 Spotify 授權狀態，請稍後重新整理。", true);
+      } else if (!state.auth.configured) {
+        setResolveHint("讀取 Spotify 播放清單前，請先在執行服務的專案 .env 設定 SPOTIFY_CLIENT_ID 和 SPOTIFY_CLIENT_SECRET，重啟服務後點「登入 Spotify」。", true);
+      } else {
+        setResolveHint("請先點右上角「登入 Spotify」授權讀取播放清單，回到網頁後再貼上網址。", true);
+      }
+      return;
+    }
+    setResolveHint(`已偵測平台：${label}，請選擇下方動作並開始執行。`);
 
     if (!state.selectedAction || !actions.includes(state.selectedAction)) {
       state.selectedAction = actions[0];
@@ -329,9 +345,6 @@
       };
       if (!data.platform) {
         setResolveHint("無法辨識此網址平台（支援 YouTube / Spotify / Bandcamp / SoundCloud / Instagram）。", true);
-      } else {
-        const label = PLATFORM_LABELS[data.platform] || data.platform;
-        setResolveHint(`已偵測平台：${label}，請選擇下方動作並開始執行。`);
       }
       renderPlatformAndActions();
     } catch (err) {

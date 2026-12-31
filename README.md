@@ -107,6 +107,10 @@ sudo apt-get install ffmpeg  # 系統層，需另外裝
 | Spotify 登入 token（`.cache`） | 不會 | 第一次跑開瀏覽器登入 |
 
 Spotify API：前往 [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) 建立 App，Redirect URI 填 `http://127.0.0.1:8888/callback`。將 `SPOTIFY_CLIENT_ID`、`SPOTIFY_CLIENT_SECRET` 填入 `.env`。
+
+網頁讀取 Spotify 播放清單也需要登入。請在啟動服務的專案目錄設定本機 `.env`，不要把檔案或內容貼到對話或提交至版本庫。若只需讀取清單，可加入 `SPOTIFY_SCOPE_WRITE=playlist-read-private` 限定網頁登入的權限，這時無法寫入清單。等工作結束、匯出所需結果後重啟服務，開啟 [本機網頁](http://127.0.0.1:8888/)，點「登入 Spotify」並確認授權範圍。登入後再貼上 `https://open.spotify.com/playlist/…` 分享網址。
+
+[Spotify 個人方案](https://developer.spotify.com/personal/documentation/web-api/concepts/access-tiers) 要求 App 擁有者具備 Premium。依 [播放清單項目 API](https://developer.spotify.com/personal/documentation/web-api/reference/get-playlists-items)，可讀取的內容取決於清單可見性及授權，Spotify 官方編輯清單會回傳 404。此 API 提供曲目資訊，沒有提供 MP3 檔案。
 ACRCloud 金鑰放 `.env`（git 忽略；`config.py` 會自動讀），三個留空就只用 Shazam。
 
 ---

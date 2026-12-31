@@ -346,7 +346,9 @@ class SpotifyPaginationAndDedupRegressionTests(OfflineQATestCase):
             sp.playlist_items.side_effect = [
                 {
                     "items": [
+                        None,
                         {"track": None},
+                        {"item": {"type": "episode", "name": "Podcast"}},
                         {"track": {
                             "name": "Track: One?",
                             "artists": [{"name": "Artist/A"}],
@@ -369,11 +371,12 @@ class SpotifyPaginationAndDedupRegressionTests(OfflineQATestCase):
                 },
             ]
             name, tracks = spotify_dl.get_spotify_tracks(
-                "https://open.spotify.com/playlist/PL999?si=tracking123"
+                "https://open.spotify.com/intl-zh/playlist/PL999?si=tracking123"
             )
         self.assertEqual(name, "Two Page List")
         self.assertEqual(len(tracks), 2)
         sp.playlist.assert_called_once_with("PL999", fields="name")
+        self.assertEqual([call.kwargs["offset"] for call in sp.playlist_items.call_args_list], [0, 4])
         self.assertEqual(tracks[0]["cover_url"], "https://img.test/1")
         self.assertIsNone(tracks[1]["cover_url"])
 
@@ -394,6 +397,22 @@ class SpotifyPaginationAndDedupRegressionTests(OfflineQATestCase):
         mock_search.assert_not_called()
         mock_dl.assert_not_called()
         mock_sleep.assert_not_called()
+
+    def test_spotify_empty_page_and_no_tracks(self):
+        sp = MagicMock()
+        sp.playlist.return_value = {"name": "Empty"}
+        sp.playlist_items.return_value = {"items": [], "next": "page2"}
+        url = "https://open.spotify.com/playlist/PL999"
+        with self.assertRaisesRegex(ValueError, "空白分頁"):
+            spotify_dl.get_spotify_tracks(url, sp=sp)
+        with (
+            patch.object(spotify_dl, "get_spotify_tracks", return_value=("Empty", [])),
+            patch.object(spotify_dl, "make_output_dir") as make_dir,
+            redirect_stdout(StringIO()) as out,
+        ):
+            self.assertFalse(spotify_dl.download_playlist(url))
+        make_dir.assert_not_called()
+        self.assertIn("沒有可讀取", out.getvalue())
 
 
 # =====================================================================
